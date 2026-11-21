@@ -82,10 +82,10 @@ For boxes exported into page content by tools such as Xournal++, omit `--annotat
 ### 4. Check the final PDF
 
 ```bash
-redact-pdf verify reviewed_FINAL.pdf -f terms.txt
+redact-pdf verify reviewed_FINAL.pdf --source in.pdf -f terms.txt
 ```
 
-Use the same terms or regex patterns as in step 1. If you used `-t` options, pass those to `verify` instead of `-f`. Open the final PDF and review it visually too: verification checks stored text and hidden image areas, not words visible inside images.
+Pass the same terms, regex patterns and email options as in step 1. The optional `--source in.pdf` also checks names and organisations inferred from the original email addresses. Open the final PDF and review it visually too: verification checks stored text and hidden image areas, not words visible inside images.
 
 ## More ways to use it
 

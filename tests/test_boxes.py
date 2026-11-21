@@ -301,3 +301,25 @@ def test_annotations_only_cli(tmp_path: Path) -> None:
     src = annotated_pdf(tmp_path / "in.pdf")
     assert main(["apply-boxes", str(src), "--annotations-only"]) == EXIT_OK
     assert "Koernich" not in page_text(tmp_path / "in_FINAL.pdf")
+
+
+def test_grid_keeps_overlaps_at_cell_edges_and_outside_page() -> None:
+    from redact_pdf.boxes import _Item, _overlaps, _PageGrid
+
+    bounds = [
+        (-1e6, -1e6, 1e6, 1e6),
+        (-200, -50, -20, -10),
+        (46, 45, 58, 61),
+        (47, 47, 49, 49),
+        (80, 80, 110, 145),
+        (870, 1020, 960, 1080),
+    ]
+    items = [_Item(i, pymupdf.Rect(rect), "path", True) for i, rect in enumerate(bounds)]
+    with pymupdf.open() as doc:
+        grid = _PageGrid(doc.new_page(), items)
+        for item in items:
+            nearby = grid.nearby(item.rect)
+            assert len({other.seqno for other in nearby}) == len(nearby)
+            assert {other.seqno for other in nearby if _overlaps(item.rect, other.rect)} == {
+                other.seqno for other in items if _overlaps(item.rect, other.rect)
+            }

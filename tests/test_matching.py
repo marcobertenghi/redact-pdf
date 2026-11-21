@@ -231,3 +231,23 @@ def test_umlaut_in_either_unicode_form(tmp_path: Path, in_pdf: str, term: str) -
     assert "rnich" not in page_text(out)
     assert "An:" in page_text(out) and "Bern" in page_text(out)
     assert report.is_clean
+
+
+def test_verify_uses_source_annotation_appearances(tmp_path: Path) -> None:
+    src = make_pdf(tmp_path / "source.pdf", ["Contact details"])
+    with pymupdf.open(src) as doc:
+        page = doc[0]
+        page.add_freetext_annot(pymupdf.Rect(72, 140, 400, 190), "jo@acmecorp.ch")
+        doc.saveIncr()
+    reviewed = make_pdf(tmp_path / "reviewed.pdf", ["AcmeCorp"])
+    assert verify_pdf(reviewed, source=src) == {1: ["acmecorp"]}
+    # MuPDF can extract a FreeText appearance even while the annotation is interactive.
+    kept = redact_pdf(src, tmp_path / "kept.pdf", keep_annotations=True)
+    assert verify_pdf(reviewed, source=src, keep_annotations=True) == {1: sorted(kept.domain_terms)}
+
+
+def test_verify_hyphenated_text_preserves_match_priority(tmp_path: Path) -> None:
+    src = make_pdf(tmp_path / "hyphen.pdf", ["Ask Mül-", "ler today."], spacing=24)
+    # Both variants cover the same source characters. The original spelling wins.
+    assert verify_pdf(src, ["Müller"], [r"Mül-\s+ler"], emails=False) == {1: ["Mül- ler"]}
+    assert verify_pdf(src, ["Müller"], emails=False) == {1: ["Müller"]}

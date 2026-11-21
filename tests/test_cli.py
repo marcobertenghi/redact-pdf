@@ -170,3 +170,24 @@ def test_verify_reports_text_outside_pages(
 ) -> None:
     assert main(["verify", str(sample_pdf), "-t", "John Smith"]) == 1
     assert "outside page text: John Smith" in capsys.readouterr().out
+
+
+def test_verify_uses_source_after_manual_edits(sample_pdf: Path, tmp_path: Path) -> None:
+    before = sample_pdf.read_bytes()
+    reviewed = tmp_path / "reviewed.pdf"
+    assert main(["redact", str(sample_pdf), str(reviewed)]) == EXIT_OK
+    check = ["verify", str(reviewed), "--source", str(sample_pdf)]
+    assert main(check) == EXIT_OK
+    with pymupdf.open(reviewed) as doc:
+        doc[0].insert_text((72, 400), "Ask Smith.")
+        doc.add_ocg("Acme")
+        doc.saveIncr()
+    assert main(["verify", str(reviewed)]) == EXIT_OK
+    assert main(check) == EXIT_LEFTOVERS
+    assert main([*check, "--no-email-names"]) == EXIT_LEFTOVERS  # layer name
+    assert main([*check, "--no-email-domains"]) == EXIT_LEFTOVERS  # page text
+    assert main([*check, "--no-email-domains", "--no-email-names"]) == EXIT_OK
+    assert main([*check, "--no-email", "-t", "Missing"]) == EXIT_OK
+    assert main([*check, "--no-email", "-t", "Smith"]) == EXIT_LEFTOVERS
+    assert main(["verify", str(reviewed), "--source", str(tmp_path / "missing.pdf")]) == EXIT_ERROR
+    assert sample_pdf.read_bytes() == before

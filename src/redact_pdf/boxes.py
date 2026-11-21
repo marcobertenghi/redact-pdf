@@ -28,7 +28,8 @@ like boxes but would leave the text readable.
 from __future__ import annotations
 
 import logging
-from collections.abc import Sequence
+from collections import defaultdict
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -236,8 +237,8 @@ def _redact(page: pymupdf.Page, boxes: Sequence[_Box]) -> None:
         )
 
 
-def _painted_items(page: pymupdf.Page) -> tuple[list[_Item], list[dict[str, Any]]]:
-    """Text, images and drawings of a page, and the raw drawings."""
+def _painted_items(page: pymupdf.Page, drawings: Sequence[dict[str, Any]]) -> list[_Item]:
+    """Text, images and drawings with their paint sequence numbers."""
     items: list[_Item] = []
     for span in page.get_texttrace():
         visible = span["type"] != _INVISIBLE_TEXT and span["opacity"] > 0
@@ -247,13 +248,12 @@ def _painted_items(page: pymupdf.Page) -> tuple[list[_Item], list[dict[str, Any]
     for seqno, (kind, rect) in enumerate(page.get_bboxlog()):
         if kind in _IMAGE_KINDS:
             items.append(_Item(seqno, pymupdf.Rect(rect), "image", True))
-    drawings = page.get_drawings()
     for d in drawings:
         colors = tuple(c for c in (d.get("fill"), d.get("color")) if c is not None)
         # White shapes (page backgrounds) are not content worth protecting.
         visible = any(not _is_white(c) for c in colors)
         items.append(_Item(d["seqno"], _painted_rect(d), "path", visible, colors))
-    return items, drawings
+    return items
 
 
 def _painted_rect(drawing: dict[str, Any]) -> pymupdf.Rect:
@@ -267,7 +267,7 @@ def _painted_rect(drawing: dict[str, Any]) -> pymupdf.Rect:
 
 
 def _overlaps(a: pymupdf.Rect, b: pymupdf.Rect) -> bool:
-    # Plain arithmetic: called for every pair of drawings, where Rect objects are slow.
+    # Plain arithmetic avoids allocating a Rect for each candidate intersection.
     width = min(a.x1, b.x1) - max(a.x0, b.x0)
     height = min(a.y1, b.y1) - max(a.y0, b.y0)
     return width > 0 and height > 0 and width * height > _MIN_OVERLAP
@@ -299,20 +299,61 @@ def _axis_aligned(quad: pymupdf.Quad) -> bool:
     return bool(abs(quad.ul.y - quad.ur.y) < 0.1 and abs(quad.ul.x - quad.ll.x) < 0.1)
 
 
+class _PageGrid:
+    """Find nearby painted items. Exact overlap and painting order are checked by the caller."""
+
+    SIDE = 16
+    MIN_CELL_SIZE = 48.0  # points
+
+    def __init__(self, page: pymupdf.Page, items: list[_Item]) -> None:
+        # At most 16 x 16 cells even for oversized or off-page drawings.
+        # Off-page coordinates share edge cells, so they are still considered.
+        self.cell_width = max(self.MIN_CELL_SIZE, page.cropbox.width / self.SIDE)
+        self.cell_height = max(self.MIN_CELL_SIZE, page.cropbox.height / self.SIDE)
+        self.items = items
+        self.cells: dict[tuple[int, int], list[int]] = defaultdict(list)
+        for i, item in enumerate(items):
+            for cell in self._cells(item.rect):
+                self.cells[cell].append(i)
+
+    @classmethod
+    def _axis_cells(cls, start: float, end: float, size: float) -> range:
+        first = int(max(0, min(cls.SIDE - 1, start / size)))
+        last = int(max(0, min(cls.SIDE - 1, end / size)))
+        return range(first, last + 1)
+
+    def _cells(self, rect: pymupdf.Rect) -> Iterator[tuple[int, int]]:
+        cols = self._axis_cells(rect.x0, rect.x1, self.cell_width)
+        rows = self._axis_cells(rect.y0, rect.y1, self.cell_height)
+        for y in rows:
+            for x in cols:
+                yield x, y
+
+    def nearby(self, rect: pymupdf.Rect) -> list[_Item]:
+        indices = {i for cell in self._cells(rect) for i in self.cells.get(cell, ())}
+        return [self.items[i] for i in indices]
+
+
 def _drawn_boxes(page: pymupdf.Page) -> tuple[list[_Box], int]:
     """Opaque shapes covering earlier content, and the number of box-like
     shapes that lie over text or images without hiding them."""
-    items, drawings = _painted_items(page)
+    drawings = page.get_drawings()
+    # Thin lines (rules, borders, underlines) are never boxes.
+    candidates = [
+        d for d in drawings if d.get("fill") is not None or (d.get("width") or 0.0) >= _MARKER_WIDTH
+    ]
+    if not candidates:
+        return [], 0
+    grid = _PageGrid(page, _painted_items(page, drawings))
     boxes: list[_Box] = []
     ignored = 0
-    for d in drawings:
+    for d in candidates:
         fill = d.get("fill")
-        if fill is None and (d.get("width") or 0.0) < _MARKER_WIDTH:
-            continue  # thin lines (rules, borders, underlines) are never boxes
         rect = pymupdf.Rect(d["rect"])  # the filled area, without the outline
         seqno = d["seqno"]
         painted = _painted_rect(d)
-        below = [i for i in items if i.seqno < seqno and _overlaps(i.rect, painted)]
+        nearby = grid.nearby(painted)
+        below = [i for i in nearby if i.seqno < seqno and _overlaps(i.rect, painted)]
         hides_content = any(i.kind in ("text", "image") for i in below)
         if not hides_content and not any(i.kind == "path" and i.visible for i in below):
             continue
@@ -325,7 +366,7 @@ def _drawn_boxes(page: pymupdf.Page) -> tuple[list[_Box], int]:
                 boxes.append(_Box(rect, tuple(fill)))
             elif _is_rectangle(d):
                 # Hides only drawings: apply when that changes nothing visible.
-                above = [i for i in items if i.seqno > seqno and _overlaps(i.rect, rect)]
+                above = [i for i in nearby if i.seqno > seqno and _overlaps(i.rect, rect)]
                 if not any(_shows_on(i, fill) for i in above):
                     boxes.append(_Box(rect, tuple(fill)))
         elif hides_content and _looks_like_a_box(d, rect):

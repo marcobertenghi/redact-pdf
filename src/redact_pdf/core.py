@@ -35,12 +35,14 @@ from redact_pdf.matching import (
     build_matchers,
     email_domain_term,
     find_in_text,
+    find_on_page,
+    page_text_variants,
     redact_text,
     select,
     term_matcher,
 )
 from redact_pdf.metadata import MetadataReport, strip_metadata
-from redact_pdf.names import email_name_terms
+from redact_pdf.names import NameTerms, email_name_terms
 from redact_pdf.pdfstrings import iter_object_strings
 
 __all__ = [
@@ -218,16 +220,10 @@ def redact_pdf(
             doc.bake(annots=True, widgets=True)
 
         if emails and (email_domains or email_names):
-            # First pass over the whole document, so a name or domain seen on
-            # the last page is also redacted on the first.
-            doc_text = _document_text(doc)
-            if email_names:
-                names = email_name_terms(doc_text)
-                report.name_terms = names.by_address
-                matchers += names.matchers
-            if email_domains:
-                report.domain_terms = _domain_terms(doc_text)
-                matchers += [term_matcher(t, kind=ORG) for t in report.domain_terms]
+            inferred, report.name_terms, report.domain_terms = _infer_email_terms(
+                doc, email_names=email_names, email_domains=email_domains
+            )
+            matchers.extend(inferred)
 
         for page in doc:
             page_no = page.number + 1
@@ -270,11 +266,26 @@ def _document_text(doc: pymupdf.Document) -> str:
     stays next to an address at the top of the next. Hyphen-joined variants
     come after all pages, so they don't come between two pages.
     """
-    variants = [PageText(page).variants for page in doc.pages()]
-    texts = [page_variants[0].text for page_variants in variants]
-    texts += [variant.text for page_variants in variants for variant in page_variants[1:]]
+    texts: list[str] = []
+    joined: list[str] = []
+    for page in doc.pages():
+        plain, *others = page_text_variants(page)
+        texts.append(plain.text)
+        joined.extend(variant.text for variant in others)
+    texts.extend(joined)
     texts += [entry[1] for entry in doc.get_toc()]
     return "\n".join(texts)
+
+
+def _infer_email_terms(
+    doc: pymupdf.Document, *, email_names: bool, email_domains: bool
+) -> tuple[list[Matcher], dict[str, list[str]], dict[str, str]]:
+    """Discover names and domains document-wide, including those first seen on the last page."""
+    text = _document_text(doc)
+    names = email_name_terms(text) if email_names else NameTerms()
+    domains = _domain_terms(text) if email_domains else {}
+    matchers = names.matchers + [term_matcher(term, kind=ORG) for term in domains]
+    return matchers, names.by_address, domains
 
 
 def _domain_terms(text: str) -> dict[str, str]:
@@ -332,6 +343,10 @@ def verify_pdf(
     *,
     emails: bool = True,
     label: str | None = DEFAULT_LABEL,
+    source: str | Path | None = None,
+    email_names: bool = True,
+    email_domains: bool = True,
+    keep_annotations: bool = False,
 ) -> dict[int, list[str]]:
     """Search a PDF for terms or patterns.
 
@@ -343,10 +358,24 @@ def verify_pdf(
     not checked, but images with content in areas no page shows are reported
     as :data:`HIDDEN_IMAGE` on their pages.
 
+    Supply the original PDF as ``source`` to check names and organisations
+    inferred from its emails as well. Use the same ``email_names``,
+    ``email_domains`` and ``keep_annotations`` settings as during redaction.
+    Source annotation appearances are baked in memory by default.
+
     Returns:
         ``{page_number: [matched_text, ...]}``; empty if clean.
     """
     matchers = build_matchers(terms, patterns, emails=emails)
+    if source is not None:
+        with open_pdf(Path(source)) as doc:
+            if emails and (email_names or email_domains):
+                if not keep_annotations:
+                    doc.bake(annots=True, widgets=True)
+                inferred, _, _ = _infer_email_terms(
+                    doc, email_names=email_names, email_domains=email_domains
+                )
+                matchers.extend(inferred)
     return _verify(Path(path), matchers, (label, *KIND_LABELS.values()))
 
 
@@ -358,7 +387,7 @@ def _verify(
     found: dict[int, list[str]] = {}
     with open_pdf(path) as doc:
         for page in doc:
-            hits = PageText(page).find(matchers, protect=on_pages)
+            hits = find_on_page(page_text_variants(page), matchers, protect=on_pages)
             if hits:
                 found[page.number + 1] = sorted({hit.name for hit in hits})
         for page_no in hidden_image_pages(doc):

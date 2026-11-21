@@ -59,6 +59,15 @@ def _add_match_args(parser: argparse.ArgumentParser) -> None:
         help="do not match email addresses (matched by default)",
     )  # fmt: skip
 
+    group.add_argument(
+        "--no-email-domains", dest="email_domains", action="store_false",
+        help="do not infer organisation names taken from email domains (acme from x@acme.com)",
+    )  # fmt: skip
+    group.add_argument(
+        "--no-email-names", dest="email_names", action="store_false",
+        help="do not infer person names taken from email addresses (display names, address parts)",
+    )  # fmt: skip
+
 
 def _configure_redact(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("input", type=Path, help="PDF file or directory of PDFs")
@@ -67,14 +76,6 @@ def _configure_redact(parser: argparse.ArgumentParser) -> None:
         help=f"output file or directory (default: <input>{REDACTED_SUFFIX}.pdf)",
     )  # fmt: skip
     _add_match_args(parser)
-    parser.add_argument(
-        "--no-email-domains", dest="email_domains", action="store_false",
-        help="do not redact organisation names taken from email domains (acme from x@acme.com)",
-    )  # fmt: skip
-    parser.add_argument(
-        "--no-email-names", dest="email_names", action="store_false",
-        help="do not redact person names taken from email addresses (display names, address parts)",
-    )  # fmt: skip
     parser.add_argument(
         "--label", default=DEFAULT_LABEL,
         help=f"text inside the boxes of your terms and regexes (default: {DEFAULT_LABEL}); "
@@ -96,6 +97,14 @@ def _configure_redact(parser: argparse.ArgumentParser) -> None:
 
 def _configure_verify(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("input", type=Path, help="PDF file to check")
+    parser.add_argument(
+        "--source", type=Path, metavar="ORIGINAL.pdf",
+        help="also check names and organisations inferred from emails in the original PDF",
+    )  # fmt: skip
+    parser.add_argument(
+        "--keep-annotations", action="store_true",
+        help="match a redact run that kept source annotations and form fields interactive",
+    )  # fmt: skip
     _add_match_args(parser)
     parser.add_argument(
         "--label", default=DEFAULT_LABEL,
@@ -279,7 +288,11 @@ def _cmd_verify(args: argparse.Namespace) -> int:
     terms = _collect_terms(args)
     if not terms and not args.regex and not args.emails:
         raise ValueError("Nothing to match: provide terms or patterns, or enable emails.")
-    found = verify_pdf(args.input, terms, args.regex, emails=args.emails, label=args.label)
+    found = verify_pdf(
+        args.input, terms, args.regex, emails=args.emails, label=args.label, source=args.source,
+        email_names=args.email_names, email_domains=args.email_domains,
+        keep_annotations=args.keep_annotations,
+    )  # fmt: skip
     if not found:
         print(f"{args.input}: clean (text, and image areas no page shows)")
         return EXIT_OK

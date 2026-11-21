@@ -102,7 +102,12 @@ With `--keep-annotations` they stay interactive, and their authors and timestamp
 
 ```bash
 redact-pdf verify in_REDACTED.pdf -f terms.txt
+redact-pdf verify reviewed_FINAL.pdf --source in.pdf -f terms.txt
 ```
+
+Supply the original PDF with `--source` to check names and organisations inferred from emails in its pages and bookmark titles. For example, if an original address was `jane.parker@acme.ch`, this can flag “Parker” in the reviewed file even after the address has been removed. The source is read locally and stays unchanged.
+
+Repeat the original `-t`, `-f`, `-r` and custom `--label` options. If you disabled inference with `--no-email-names`, `--no-email-domains` or `--no-email`, use the same flags here. If you used `redact --keep-annotations`, pass `--keep-annotations` to `verify` so inference treats source comments and form fields the same way.
 
 Searches the text of every page, including [text outside the visible page](#hidden-text), and lists any remaining matches, including email addresses unless `--no-email` is given. Text strings outside the pages (metadata, bookmarks, layer names, link targets and so on) are checked too and listed as `outside page text`. Images that still hold content in areas no page shows are listed as `image content outside the visible page` ([details](#hidden-image-areas)). Useful after manual edits or on files redacted with other tools.
 

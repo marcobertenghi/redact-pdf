@@ -32,7 +32,9 @@ __all__ = [
     "build_matchers",
     "email_domain_term",
     "find_in_text",
+    "find_on_page",
     "normalise_terms",
+    "page_text_variants",
     "redact_text",
     "term_matcher",
     "whole_word",
@@ -276,14 +278,73 @@ def redact_text(
 
 
 class _TextVariant(NamedTuple):
-    """Extracted text and its mapping back to the original page characters.
-
-    Inserted line breaks map to -1. Dehyphenated text omits characters from
-    the mapping, but the remaining indices still refer to the original page.
-    """
+    """Page text and the source character range contributed by each line."""
 
     text: str
-    char_indices: list[int]
+    lines: list[tuple[range, bool]]  # source characters, followed by an inserted newline?
+
+    @property
+    def char_indices(self) -> list[int]:
+        indices: list[int] = []
+        for chars, newline in self.lines:
+            indices.extend(chars)
+            if newline:
+                indices.append(-1)
+        return indices
+
+
+def _text_variants(lines: Sequence[str]) -> list[_TextVariant]:
+    """Render the same line breaks and hyphen joins for search and box placement."""
+    laid_out = [line + "\n" for line in lines]
+    joined = laid_out.copy()
+    ranges = []
+    joined_ranges = []
+    offset = 0
+    for n, line in enumerate(lines):
+        chars = range(offset, offset + len(line))
+        offset = chars.stop
+        ranges.append((chars, True))
+        tail = line.rstrip()
+        if (
+            len(tail) >= 2
+            and tail[-1] in _LINE_END_HYPHENS
+            and tail[-2].isalpha()
+            and n + 1 < len(lines)
+            and lines[n + 1][:1].isalpha()
+        ):
+            joined[n] = tail[:-1]
+            joined_ranges.append((chars[: len(tail) - 1], False))
+        else:
+            joined_ranges.append((chars, True))
+
+    variants = [_TextVariant("".join(laid_out), ranges)]
+    if joined != laid_out:
+        variants.append(_TextVariant("".join(joined), joined_ranges))
+    return variants
+
+
+def page_text_variants(page: pymupdf.Page) -> list[_TextVariant]:
+    """Extract searchable text, including off-page content, without glyph boxes."""
+    text: str = page.get_text("text", clip=EVERYWHERE, flags=TEXT_FLAGS)
+    lines = text.removesuffix("\n").split("\n") if text else []
+    return _text_variants(lines)
+
+
+def find_on_page(
+    variants: Sequence[_TextVariant], matchers: Sequence[Matcher], protect: Iterable[str] = ()
+) -> list[Span]:
+    """Keep the first match for each source range across both text variants."""
+    found: dict[tuple[int, int], tuple[str, str]] = {}
+    for variant in variants:
+        hits = find_in_text(variant.text, matchers, protect)
+        if not hits:
+            continue
+        indices = variant.char_indices
+        for name, start, end, kind in hits:
+            chars = [i for i in indices[start:end] if i >= 0]
+            if chars:
+                found.setdefault((chars[0], chars[-1] + 1), (name, kind))
+    return [Span(name, start, end, kind) for (start, end), (name, kind) in found.items()]
 
 
 class PageText:
@@ -299,7 +360,7 @@ class PageText:
         self.chars: list[str] = []
         self.boxes: list[tuple[float, float, float, float]] = []
         self.line_of: list[int] = []
-        lines: list[tuple[int, int]] = []  # (start, end) character indices
+        lines: list[str] = []
 
         raw = page.get_text("rawdict", clip=EVERYWHERE, flags=TEXT_FLAGS)
         for block in raw["blocks"]:
@@ -310,55 +371,13 @@ class PageText:
                         self.chars.append(char["c"])
                         self.boxes.append(tuple(char["bbox"]))
                         self.line_of.append(len(lines))
-                lines.append((start, len(self.chars)))
+                lines.append("".join(self.chars[start:]))
 
-        self.variants = [self._render(lines, dehyphenate=False)]
-        joined = self._render(lines, dehyphenate=True)
-        if joined.text != self.variants[0].text:
-            self.variants.append(joined)
-
-    def _render(self, lines: Sequence[tuple[int, int]], *, dehyphenate: bool) -> _TextVariant:
-        """Return the text and, per text position, its character index (-1 for
-        the newlines added between lines).
-
-        Lines are joined across text blocks too: MuPDF often puts lines with
-        wider spacing in separate blocks, and a wrong join can only cause
-        extra redaction, never less.
-        """
-        text: list[str] = []
-        index: list[int] = []
-        for n, (start, end) in enumerate(lines):
-            stop = end
-            join = False
-            if dehyphenate and n + 1 < len(lines):
-                last = end
-                while last > start and self.chars[last - 1].isspace():
-                    last -= 1
-                nxt = lines[n + 1][0]
-                if (
-                    last > start + 1
-                    and self.chars[last - 1] in _LINE_END_HYPHENS
-                    and self.chars[last - 2].isalpha()
-                    and nxt < len(self.chars)
-                    and self.chars[nxt].isalpha()
-                ):
-                    stop, join = last - 1, True
-            text += self.chars[start:stop]
-            index += range(start, stop)
-            if not join:
-                text.append("\n")
-                index.append(-1)
-        return _TextVariant("".join(text), index)
+        self.variants = _text_variants(lines)
 
     def find(self, matchers: Sequence[Matcher], protect: Iterable[str] = ()) -> list[Span]:
         """Matches with their first and end character index on the page."""
-        found: dict[tuple[int, int], tuple[str, str]] = {}
-        for variant in self.variants:
-            for name, start, end, kind in find_in_text(variant.text, matchers, protect):
-                chars = [i for i in variant.char_indices[start:end] if i >= 0]
-                if chars:
-                    found.setdefault((chars[0], chars[-1] + 1), (name, kind))
-        return [Span(name, start, end, kind) for (start, end), (name, kind) in found.items()]
+        return find_on_page(self.variants, matchers, protect)
 
     def rects(self, covered: Mapping[int, str]) -> list[tuple[pymupdf.Rect, str]]:
         """One rectangle, with its kind of match, per run of consecutive
