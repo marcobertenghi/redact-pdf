@@ -42,6 +42,7 @@ from redact_pdf.document import (
     clean_and_save,
     default_output_path,
     open_pdf,
+    staged_output,
 )
 from redact_pdf.images import blank_hidden_image_areas, hidden_image_pages
 from redact_pdf.metadata import MetadataReport
@@ -74,7 +75,7 @@ class BoxReport:
     """Summary of an :func:`apply_boxes` run.
 
     Attributes:
-        output: Path of the written PDF.
+        output: Requested destination. Published only if verification passes.
         drawn: ``{page_number: count}`` of boxes drawn into the page content.
         annotations: ``{page_number: count}`` of annotations applied as boxes.
         ignored: ``{page_number: count}`` of shapes that lie over text or
@@ -189,11 +190,14 @@ def apply_boxes(
         report.hidden_images = blank_hidden_image_areas(doc)
         data = doc.tobytes(garbage=4, deflate=True)
 
-    report.metadata, _ = clean_and_save(data, dst, scrub=scrub)
-    report.leftovers = _check(dst, hidden)
-    with pymupdf.open(dst) as out:
-        report.image_leftovers = hidden_image_pages(out)
-    logger.info("Wrote %s with %d box(es) applied", dst, report.total)
+    with staged_output(dst) as staged:
+        report.metadata, _ = clean_and_save(data, staged, scrub=scrub)
+        report.leftovers = _check(staged, hidden)
+        with open_pdf(staged) as out:
+            report.image_leftovers = hidden_image_pages(out)
+        if report.is_clean:
+            staged.replace(dst)
+            logger.info("Wrote %s with %d box(es) applied", dst, report.total)
     return report
 
 

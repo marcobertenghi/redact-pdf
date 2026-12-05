@@ -21,6 +21,7 @@ from redact_pdf.document import (
     check_output_path,
     default_output_path,
     open_pdf,
+    staged_output,
 )
 from redact_pdf.document import clean_and_save as clean_and_save
 from redact_pdf.images import HIDDEN_IMAGE, blank_hidden_image_areas, hidden_image_pages
@@ -86,7 +87,7 @@ class RedactionReport:
     """Summary of a redaction run.
 
     Attributes:
-        output: Path of the written PDF.
+        output: Requested destination. Published only if verification passes.
         hits: ``{page_number: {matched_text: count}}`` (1-based page numbers).
         image_pages: ``{page_number: image_count}``. Text inside images is not
             detected, so these pages should be reviewed manually.
@@ -247,15 +248,17 @@ def redact_pdf(
         # passes below only see (and report) what is really in the file.
         data = doc.tobytes(garbage=4, deflate=True)
 
-    report.metadata, hidden = clean_and_save(
-        data, dst, scrub=scrub, strings=lambda s: redact_text(s, matchers, replacements)
-    )
-    report.hidden_text = dict(hidden)
-
-    logger.info("Wrote %s with %d redaction(s)", dst, report.total)
-    report.leftovers = _verify(dst, matchers, labels.values())
-    if report.leftovers:
-        logger.info("Terms still present in %s: %s", dst, report.leftovers)
+    with staged_output(dst) as staged:
+        report.metadata, hidden = clean_and_save(
+            data, staged, scrub=scrub, strings=lambda s: redact_text(s, matchers, replacements)
+        )
+        report.hidden_text = dict(hidden)
+        report.leftovers = _verify(staged, matchers, labels.values())
+        if report.is_clean:
+            staged.replace(dst)
+            logger.info("Wrote %s with %d redaction(s)", dst, report.total)
+        else:
+            logger.info("Terms still present; output not published: %s", report.leftovers)
     return report
 
 

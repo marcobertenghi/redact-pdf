@@ -159,7 +159,12 @@ def test_invisible_text_is_kept_without_scrub(tmp_path: Path) -> None:
 
 
 def test_other_commands_remove_text_outside_the_page_too(cropped_pdf: Path, tmp_path: Path) -> None:
-    boxes = apply_boxes(cropped_pdf, tmp_path / "boxes.pdf")
+    marked = tmp_path / "marked.pdf"
+    with pymupdf.open(cropped_pdf) as doc:
+        page = doc[0]
+        page.add_redact_annot(page.search_for("Kept line.")[0])
+        doc.save(marked)
+    boxes = apply_boxes(marked, tmp_path / "boxes.pdf")
     pages = remove_pages(cropped_pdf, "1", tmp_path / "pages.pdf")
     for report in (boxes, pages):
         assert report.metadata.removed[OUTSIDE_TEXT]

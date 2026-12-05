@@ -266,6 +266,10 @@ def _redact_jobs(src: Path, dst: Path | None) -> list[tuple[Path, Path]]:
     return [(f, out_dir / default_output_path(f).name) for f in files]
 
 
+def _not_published() -> None:
+    print("  Output not published; any existing destination is unchanged.", file=sys.stderr)
+
+
 def _cmd_redact(args: argparse.Namespace) -> int:
     terms = _collect_terms(args)
     label = None if args.no_label else args.label
@@ -280,6 +284,7 @@ def _cmd_redact(args: argparse.Namespace) -> int:
         )  # fmt: skip
         _print_report(report)
         if not report.is_clean:
+            _not_published()
             exit_code = EXIT_LEFTOVERS
     return exit_code
 
@@ -329,6 +334,8 @@ def _print_removal_report(report: PageRemovalReport) -> None:
 def _cmd_remove_pages(args: argparse.Namespace) -> int:
     report = remove_pages(args.input, args.pages, args.output, scrub=not args.no_scrub)
     _print_removal_report(report)
+    if not report.is_clean:
+        _not_published()
     return EXIT_OK if report.is_clean else EXIT_LEFTOVERS
 
 
@@ -376,6 +383,8 @@ def _cmd_apply_boxes(args: argparse.Namespace) -> int:
         args.input, args.output, scrub=not args.no_scrub, annotations_only=args.annotations_only
     )
     _print_box_report(report, annotations_only=args.annotations_only)
+    if not report.is_clean:
+        _not_published()
     return EXIT_OK if report.is_clean else EXIT_LEFTOVERS
 
 

@@ -174,7 +174,7 @@ Renders every page, including annotations, to an image. Nothing hidden survives,
 | Code | Meaning |
 | --- | --- |
 | `0` | Success; output is clean |
-| `1` | Matches remain in the output (or in the file passed to `verify`); for `apply-boxes`: no boxes found, text left under a box, or a mark that does not hide text; for `remove-pages`: a removed page is still in the file |
+| `1` | Matches remain in the candidate output (not published) or the file passed to `verify`; for `apply-boxes`: no boxes found, text left under a box, or a mark that does not hide text; for `remove-pages`: a removed page is still in the file |
 | `2` | Error, e.g. missing file, encrypted PDF, invalid arguments |
 
 This makes the tool easy to use in scripts and CI pipelines.

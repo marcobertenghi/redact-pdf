@@ -125,14 +125,14 @@ def test_shapes_that_do_not_hide_text_are_reported(
     assert report.total == 0
     assert report.ignored == {1: 1}
     assert not report.is_clean
-    assert "Lukas Koernich" in page_text(report.output)
+    assert not report.output.exists()
 
 
 def test_page_without_boxes_is_reported(tmp_path: Path) -> None:
     report = apply_boxes(reviewed_pdf(tmp_path / "in.pdf", lambda p: None), tmp_path / "out.pdf")
     assert report.total == 0 and not report.ignored
     assert not report.is_clean
-    assert NAME_LINE in page_text(report.output)
+    assert not report.output.exists()
 
 
 def test_box_on_rotated_page(tmp_path: Path) -> None:
@@ -288,7 +288,7 @@ def test_annotations_only_cli_does_not_apply_page_drawings(
 ) -> None:
     src = reviewed_pdf(tmp_path / "in.pdf", box(NAME))
     assert main(["apply-boxes", str(src), "--annotations-only"]) == EXIT_LEFTOVERS
-    assert "Koernich" in page_text(tmp_path / "in_FINAL.pdf")
+    assert not (tmp_path / "in_FINAL.pdf").exists()
     output = capsys.readouterr().out
     assert "no annotation boxes found" in output
     assert "rerun without --annotations-only" in output

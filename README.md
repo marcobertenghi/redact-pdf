@@ -111,7 +111,7 @@ redact-pdf flatten reviewed.pdf --dpi 300
 # Writes reviewed_FLATTENED.pdf; text is no longer searchable
 ```
 
-The input is never overwritten. An existing output file is overwritten. Batch redaction skips files ending in `_REDACTED`.
+The input is never overwritten. For `redact`, `apply-boxes`, and `remove-pages`, an output is published only after its checks pass. A failed run leaves any existing destination unchanged; do not mistake it for a new result. Batch redaction skips files ending in `_REDACTED`.
 
 ## Matching and defaults
 

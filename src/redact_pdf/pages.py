@@ -17,7 +17,13 @@ from pathlib import Path
 
 import pymupdf
 
-from redact_pdf.document import check_output_path, clean_and_save, default_output_path, open_pdf
+from redact_pdf.document import (
+    check_output_path,
+    clean_and_save,
+    default_output_path,
+    open_pdf,
+    staged_output,
+)
 from redact_pdf.metadata import MetadataReport
 
 __all__ = ["TRIMMED_SUFFIX", "PageRemovalReport", "parse_pages", "remove_pages"]
@@ -38,7 +44,7 @@ class PageRemovalReport:
     """Summary of a :func:`remove_pages` run.
 
     Attributes:
-        output: Path of the written PDF.
+        output: Requested destination. Published only if verification passes.
         removed: The removed pages, numbered as in the input (1-based).
         pages_left: Number of pages in the output.
         bookmarks: Number of bookmarks to removed pages that were dropped.
@@ -144,9 +150,12 @@ def remove_pages(
         report.pages_left = doc.page_count
         data = doc.tobytes(garbage=4, deflate=True)
 
-    report.metadata, _ = clean_and_save(data, dst, scrub=scrub)
-    report.leftovers = _orphaned_pages(dst)
-    logger.info("Wrote %s without %d page(s)", dst, len(report.removed))
+    with staged_output(dst) as staged:
+        report.metadata, _ = clean_and_save(data, staged, scrub=scrub)
+        report.leftovers = _orphaned_pages(staged)
+        if report.is_clean:
+            staged.replace(dst)
+            logger.info("Wrote %s without %d page(s)", dst, len(report.removed))
     return report
 
 

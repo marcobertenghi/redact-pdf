@@ -23,6 +23,8 @@ from collections import defaultdict
 
 import pymupdf
 
+from redact_pdf.document import RedactionError
+
 __all__ = ["HIDDEN_IMAGE", "blank_hidden_image_areas", "hidden_image_pages"]
 
 logger = logging.getLogger(__name__)
@@ -84,8 +86,8 @@ def hidden_image_pages(doc: pymupdf.Document) -> dict[int, int]:
         xrefs = [xref] + [s for s in [_smask(doc, xref)] if s is not None]
         try:
             hidden = any(_has_content(_load(doc, x), visible, _JPEG_EDGE) for x in xrefs)
-        except (RuntimeError, ValueError):
-            continue
+        except (RuntimeError, ValueError) as exc:
+            raise RedactionError(f"Could not verify hidden areas of image {xref}: {exc}") from exc
         if hidden:
             for page_no in sorted({page_no for page_no, _ in placements}):
                 pages[page_no] += 1

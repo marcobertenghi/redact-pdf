@@ -9,8 +9,10 @@ the remaining strings are rewritten and reported.
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pymupdf
 
@@ -54,6 +56,17 @@ def check_output_path(input_path: Path, output_path: Path) -> None:
     if input_path.resolve() == output_path.resolve():
         raise RedactionError("Output must differ from input; the original is never overwritten.")
     output_path.parent.mkdir(parents=True, exist_ok=True)
+
+
+@contextmanager
+def staged_output(dst: Path) -> Iterator[Path]:
+    """Keep an unverified PDF private and on the same filesystem as its destination.
+
+    The caller explicitly publishes it with Path.replace only after verification.
+    Otherwise, the staging directory and its contents are removed on exit.
+    """
+    with TemporaryDirectory(prefix=".redact-pdf-", dir=dst.parent) as directory:
+        yield Path(directory) / "unverified.pdf"
 
 
 def remove_links(doc: pymupdf.Document) -> int:
