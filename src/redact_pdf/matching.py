@@ -37,6 +37,7 @@ __all__ = [
     "page_text_variants",
     "redact_text",
     "term_matcher",
+    "variants_from_text",
     "whole_word",
 ]
 
@@ -211,7 +212,13 @@ def _inside(start: int, end: int, ranges: Sequence[tuple[int, int]]) -> bool:
     return any(lo <= start and end <= hi for lo, hi in ranges)
 
 
-def find_in_text(text: str, matchers: Sequence[Matcher], protect: Iterable[str] = ()) -> list[Span]:
+def find_in_text(
+    text: str,
+    matchers: Sequence[Matcher],
+    protect: Iterable[str] = (),
+    *,
+    unmatched: set[str] | None = None,
+) -> list[Span]:
     """All non-blank matches in ``text``. Matches lying entirely inside an
     occurrence of one of ``protect`` (the redaction labels) are ignored."""
     protected = _protected(text, protect)
@@ -221,6 +228,9 @@ def find_in_text(text: str, matchers: Sequence[Matcher], protect: Iterable[str] 
             if matcher.capitalised and not m.group(0)[:1].isupper():
                 continue
             if m.group(0).strip() and not _inside(m.start(), m.end(), protected):
+                # A literal inside a longer match still occurred, even if it gets no box.
+                if unmatched and matcher.kind == TERM and matcher.key is not None:
+                    unmatched.discard(matcher.key)
                 spans.append(Span(matcher.name(m), m.start(), m.end(), matcher.kind))
     return spans
 
@@ -258,15 +268,18 @@ def _runs(covered: Mapping[int, str]) -> list[tuple[int, int, str]]:
 
 
 def redact_text(
-    text: str, matchers: Sequence[Matcher], labels: Mapping[str, str]
+    text: str,
+    matchers: Sequence[Matcher],
+    labels: Mapping[str, str],
+    *,
+    unmatched: set[str] | None = None,
 ) -> tuple[str, Counter[str]]:
     """Replace every match (merged into runs) by the label of its kind.
 
-    ``labels`` maps each kind of match to its replacement. Existing
-    occurrences of a label are left alone, so running twice does not nest
-    labels. Returns the new text and the per-name counts.
+    ``labels`` maps each kind of match to a safe replacement. Treat existing
+    label-like text as ordinary input. Return the new text and per-name counts.
     """
-    counts, covered = select(find_in_text(text, matchers, protect=set(labels.values())))
+    counts, covered = select(find_in_text(text, matchers, unmatched=unmatched))
     if not covered:
         return text, counts
     out, pos = [], 0
@@ -325,18 +338,26 @@ def _text_variants(lines: Sequence[str]) -> list[_TextVariant]:
 
 def page_text_variants(page: pymupdf.Page) -> list[_TextVariant]:
     """Extract searchable text, including off-page content, without glyph boxes."""
-    text: str = page.get_text("text", clip=EVERYWHERE, flags=TEXT_FLAGS)
+    return variants_from_text(page.get_text("text", clip=EVERYWHERE, flags=TEXT_FLAGS))
+
+
+def variants_from_text(text: str) -> list[_TextVariant]:
+    """Recover line mappings from extracted text, including cached discovery text."""
     lines = text.removesuffix("\n").split("\n") if text else []
     return _text_variants(lines)
 
 
 def find_on_page(
-    variants: Sequence[_TextVariant], matchers: Sequence[Matcher], protect: Iterable[str] = ()
+    variants: Sequence[_TextVariant],
+    matchers: Sequence[Matcher],
+    protect: Iterable[str] = (),
+    *,
+    unmatched: set[str] | None = None,
 ) -> list[Span]:
     """Keep the first match for each source range across both text variants."""
     found: dict[tuple[int, int], tuple[str, str]] = {}
     for variant in variants:
-        hits = find_in_text(variant.text, matchers, protect)
+        hits = find_in_text(variant.text, matchers, protect, unmatched=unmatched)
         if not hits:
             continue
         indices = variant.char_indices
@@ -375,9 +396,15 @@ class PageText:
 
         self.variants = _text_variants(lines)
 
-    def find(self, matchers: Sequence[Matcher], protect: Iterable[str] = ()) -> list[Span]:
+    def find(
+        self,
+        matchers: Sequence[Matcher],
+        protect: Iterable[str] = (),
+        *,
+        unmatched: set[str] | None = None,
+    ) -> list[Span]:
         """Matches with their first and end character index on the page."""
-        return find_on_page(self.variants, matchers, protect)
+        return find_on_page(self.variants, matchers, protect, unmatched=unmatched)
 
     def rects(self, covered: Mapping[int, str]) -> list[tuple[pymupdf.Rect, str]]:
         """One rectangle, with its kind of match, per run of consecutive

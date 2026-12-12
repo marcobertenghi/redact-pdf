@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from unittest.mock import patch
 
 import pymupdf
 
@@ -221,3 +222,53 @@ def test_text_outside_the_page_does_not_confuse_image_areas(tmp_path: Path) -> N
     with pymupdf.open(report.output) as doc:
         seen = [colours(doc, xref) for _, xref in images(report.output)]
     assert sorted(seen, key=sorted) == sorted([{RED, GREEN}, {BLUE, GREEN}], key=sorted)
+
+
+def test_same_size_scans_use_page_resources(tmp_path: Path) -> None:
+    src = tmp_path / "scans.pdf"
+    with pymupdf.open() as doc:
+        for colour in (RED, BLUE):
+            page = doc.new_page(width=200, height=800)
+            pix = tall_image()
+            pix.set_rect(pymupdf.IRect(10, 10, 40, 40), colour)
+            page.insert_image(page.rect, pixmap=pix)
+        doc.save(src)
+    with pymupdf.open(src) as doc, patch("redact_pdf.images.pymupdf.Pixmap") as decode:
+        assert hidden_image_pages(doc) == {}
+        decode.assert_not_called()
+
+
+def test_same_size_images_on_one_page_use_pixel_identity(tmp_path: Path) -> None:
+    src = tmp_path / "two.pdf"
+    with pymupdf.open() as doc:
+        page = doc.new_page(width=400, height=800)
+        page.insert_image(pymupdf.Rect(0, 0, 200, 800), pixmap=tall_image())
+        second = tall_image()
+        second.set_rect(pymupdf.IRect(10, 600, 80, 780), GREEN)
+        page.insert_image(pymupdf.Rect(200, 400, 400, 1200), pixmap=second)
+        doc.save(src)
+    assert verify_pdf(src) == {1: [HIDDEN_IMAGE]}
+    report = redact_pdf(src)
+    assert report.is_clean and report.hidden_images == 1
+    with pymupdf.open(report.output) as doc:
+        assert any(BLUE in colours(doc, xref) for _, xref in images(report.output))
+        assert all(GREEN not in colours(doc, xref) for _, xref in images(report.output))
+
+
+def test_same_size_inline_image_does_not_hide_a_cropped_resource(tmp_path: Path) -> None:
+    with pymupdf.open(cropped_image(tmp_path / "crop.pdf")) as doc:
+        page = doc[0]
+        stream = page.get_contents()[-1]
+        # A fully visible inline image with the dimensions of the cropped XObject.
+        inline = b"q 100 0 0 400 220 100 cm BI /W 200 /H 800 /BPC 8 /CS /G ID "
+        doc.update_stream(
+            stream, doc.xref_stream(stream) + b"\n" + inline + bytes(200 * 800) + b" EI Q"
+        )
+        assert hidden_image_pages(doc) == {1: 1}
+
+
+def test_cropped_image_in_nested_form(tmp_path: Path) -> None:
+    with pymupdf.open(cropped_image(tmp_path / "crop.pdf")) as source, pymupdf.open() as doc:
+        page = doc.new_page(width=400, height=600)
+        page.show_pdf_page(page.rect, source, 0)
+        assert hidden_image_pages(doc) == {1: 1}

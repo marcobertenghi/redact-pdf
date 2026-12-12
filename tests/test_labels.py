@@ -94,7 +94,7 @@ def test_own_term_decides_over_a_derived_one(letter: Path, tmp_path: Path) -> No
     assert labels_on_page(report.output) == ["NAME", "EMAIL", "NAME", "REDACTED"]
 
 
-def test_labels_are_not_reported_as_leftovers(tmp_path: Path) -> None:
+def test_inferred_names_that_match_labels_get_safe_replacements(tmp_path: Path) -> None:
     # The organisation is called "Org", the person "Name": both labels match a term.
     src = tmp_path / "in.pdf"
     with pymupdf.open() as doc:
@@ -104,7 +104,7 @@ def test_labels_are_not_reported_as_leftovers(tmp_path: Path) -> None:
         )
         doc.save(src)
     report = redact_pdf(src, tmp_path / "out.pdf")
-    assert {"NAME", "EMAIL", "ORG"} <= set(labels_on_page(report.output))
+    assert set(labels_on_page(report.output)) == {"EMAIL", "REDACTED"}
     assert report.is_clean
     assert verify_pdf(report.output, ["org", "name"]) == {}
 
@@ -152,3 +152,27 @@ def test_adjacent_matches_of_different_kinds_stay_apart() -> None:
     _, covered = select(find_in_text(text, matchers))
     assert [covered[i] for i in range(len(text))] == [NAME] * 2 + [TERM] * 5
     assert redact_text(text, matchers, {TERM: "[T]", NAME: "[N]"})[0] == "[N][T]"
+
+
+def test_label_spelling_cannot_hide_page_or_document_matches(tmp_path: Path) -> None:
+    src = tmp_path / "in.pdf"
+    with pymupdf.open() as doc:
+        doc.new_page().insert_text((72, 100), "ORG ACME REDACTED")
+        doc.set_toc([[1, "Contract for ORG", 1]])
+        doc.add_ocg("ACME")
+        doc.save(src)
+    terms = ["ORG", "ACME", "REDACTED"]
+    assert verify_pdf(src, terms, label="ACME") == {0: ["ACME", "ORG"], 1: sorted(terms)}
+    report = redact_pdf(src, terms=terms, label="ACME")
+    assert report.is_clean and report.bookmarks == 1
+    assert report.hidden_text == {"ACME": 1}
+    assert verify_pdf(report.output, terms) == {}
+    with pymupdf.open(report.output) as doc:
+        assert doc.get_toc()[0][1] == "Contract for ***"
+
+
+def test_custom_label_matching_regex_falls_back_to_default(letter: Path) -> None:
+    report = redact_pdf(letter, patterns=["Falcon|XYZ"], label="XYZ")
+    assert report.is_clean
+    assert "REDACTED" in page_text(report.output)
+    assert verify_pdf(report.output, patterns=["Falcon|XYZ"], label="XYZ") == {}

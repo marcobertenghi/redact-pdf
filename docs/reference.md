@@ -11,6 +11,9 @@ redact-pdf redact in.pdf
 # Plus literal terms
 redact-pdf redact in.pdf -t "John Smith" -t "ACME GmbH"
 
+# Preview matches without writing a PDF
+redact-pdf redact in.pdf -f terms.txt --dry-run
+
 # Terms from a file (see examples/terms.example.txt)
 redact-pdf redact in.pdf -f terms.txt
 
@@ -30,6 +33,7 @@ redact-pdf redact ./documents ./redacted -f terms.txt
 | Option | Description |
 | --- | --- |
 | `OUTPUT` | Optional. File or directory. Default: `<input>_REDACTED.pdf` next to the input. |
+| `--dry-run` | Preview matches for a file or folder. Existing outputs are left untouched. |
 | `-t, --term TEXT` | Literal text to match as whole words, case-insensitive. Repeatable. |
 | `-f, --terms-file FILE` | One term per line; lines starting with `#` are ignored. |
 | `-r, --regex PATTERN` | Regular expression to match. Repeatable. |
@@ -48,7 +52,13 @@ Regular expressions are applied as written: they are case-sensitive unless you a
 
 For intentional matching inside longer words, use a regular expression: `-r "(?i)Smith"` also removes the "Smith" in "Smithson".
 
-The input file is never modified; an existing output file is overwritten. In batch mode, files already ending in `_REDACTED` are skipped, so running the same command twice is safe.
+The command replaces an existing output only after verification succeeds. Batch mode skips files ending in `_REDACTED`.
+
+### Preview and unmatched terms
+
+Use `--dry-run` to review page matches, inferred names and organisations, bookmarks, other PDF strings and pages with images. The preview examines strings before cleanup, so it can include metadata or links that cleanup later removes. It skips writing and final verification.
+
+Both preview and redaction warn if a literal from `-t` or `-f` has no match. A shorter term inside a longer match still counts as found. Warnings are advisory and leave the exit code alone. Check for typos, alternate spellings and text stored in images.
 
 ### Labels
 
@@ -63,7 +73,7 @@ Each box says what kind of text it replaced:
 
 The same labels replace matches in bookmarks and other text outside the pages. Where several kinds match the same text, the longest match decides, and among equal ones your own term: listing `Acme` yourself labels it `REDACTED` even if it is also found from an email domain.
 
-A label is drawn only if it fits its box at a readable size; otherwise the box stays plain black. `--single-label` puts the `--label` text in every box, and `--no-label` leaves all boxes plain. `verify` ignores label text, so a label is never reported as a leftover.
+A label is drawn only if it fits its box at a readable size; otherwise the box stays plain black. `--single-label` puts the `--label` text in every box, and `--no-label` leaves all boxes plain. If a search rule matches a label, the tool substitutes `REDACTED` when safe. Otherwise it uses a plain box and replaces matches outside the pages with `***` or an empty string. Verification reports matching text even when it looks like a label. This can flag labels in older files.
 
 ### Built-in email detection
 
@@ -107,7 +117,7 @@ redact-pdf verify reviewed_FINAL.pdf --source in.pdf -f terms.txt
 
 Supply the original PDF with `--source` to check names and organisations inferred from emails in its pages and bookmark titles. For example, if an original address was `jane.parker@acme.ch`, this can flag “Parker” in the reviewed file even after the address has been removed. The source is read locally and stays unchanged.
 
-Repeat the original `-t`, `-f`, `-r` and custom `--label` options. If you disabled inference with `--no-email-names`, `--no-email-domains` or `--no-email`, use the same flags here. If you used `redact --keep-annotations`, pass `--keep-annotations` to `verify` so inference treats source comments and form fields the same way.
+Repeat the original `-t`, `-f` and `-r` options. Older commands with `verify --label` still work, and the label receives the same checks as other text. If you disabled inference with `--no-email-names`, `--no-email-domains` or `--no-email`, use the same flags here. If you used `redact --keep-annotations`, pass `--keep-annotations` to `verify` so inference treats source comments and form fields the same way.
 
 Searches the text of every page, including [text outside the visible page](#hidden-text), and lists any remaining matches, including email addresses unless `--no-email` is given. Text strings outside the pages (metadata, bookmarks, layer names, link targets and so on) are checked too and listed as `outside page text`. Images that still hold content in areas no page shows are listed as `image content outside the visible page` ([details](#hidden-image-areas)). Useful after manual edits or on files redacted with other tools.
 
@@ -119,7 +129,14 @@ redact-pdf apply-boxes reviewed.pdf final.pdf
 
 # Faster after marking blots or highlights in Firefox and saving normally
 redact-pdf apply-boxes reviewed.pdf --annotations-only
+
+# Check the final candidate against the original search rules as well
+redact-pdf apply-boxes reviewed.pdf --annotations-only --source in.pdf -f terms.txt
 ```
+
+Adding `--source`, `-t`, `-f` or `-r` enables the same text checks as [verify](#verify-check-for-leftovers), including emails by default. These options check for remaining matches throughout the file. Only the marked areas are redacted. If a match remains, the command reports it and leaves any existing destination untouched. Correct the reviewed file and run the command again.
+
+Use the same email options as in the original redaction. Here `--keep-annotations` controls how the source is read for name inference. Marks in the reviewed PDF are always applied. With no text options, the command checks the marked areas and hidden image content as usual.
 
 Marks drawn in a PDF viewer such as Firefox only *cover* content; the text, image pixels and drawings underneath stay in the file. `apply-boxes` deletes what is under each box, like `redact` does for matched text. Pages are not turned into images, so the rest of the text stays searchable and the file stays small: a 23-page document with 9 boxes went from 387 KB to 392 KB, where `flatten` produced 7.1 MB.
 
@@ -140,7 +157,7 @@ Filled design elements are left alone: a black header bar with white text on it 
 
 Use `--annotations-only` when your manual marks are annotations, as with Firefox's **Draw** and **Highlight** tools saved with **Save**. Each pen stroke becomes the same box as in the default mode, including its pen width; separate blots stay separate. This mode skips searching existing page drawings for boxes, so earlier automatic redactions are not detected and applied again. It still removes content under the manual marks, cleans metadata and hidden image areas, and verifies the result.
 
-Boxes already drawn into page content, such as Xournal++ exports, are not applied or checked in this mode. Use the default mode for those files, including mixed files where some manual marks are annotations and others are page drawings. Text boxes and comments are merged into the page but are not treated as redaction marks in `--annotations-only` mode. If no annotation marks are found, the command warns and exits with code 1.
+Boxes already drawn into page content, such as Xournal++ exports, are not applied or checked in this mode. Use the default mode for those files, including mixed files where some manual marks are annotations and others are page drawings. Text boxes and comments are merged into the page but are not treated as redaction marks in `--annotations-only` mode. If no annotation marks are found, the command skips cleanup and writing, warns and exits with code 1.
 
 `apply-boxes` exits with code 1 and a warning when it finds no boxes, or when something lies over text without hiding it: a see-through fill, the highlighter or a pen scribble. Such marks look like redactions on screen but leave the text readable and copyable; redraw them as filled boxes.
 
@@ -173,8 +190,8 @@ Renders every page, including annotations, to an image. Nothing hidden survives,
 
 | Code | Meaning |
 | --- | --- |
-| `0` | Success; output is clean |
-| `1` | Matches remain in the candidate output (not published) or the file passed to `verify`; for `apply-boxes`: no boxes found, text left under a box, or a mark that does not hide text; for `remove-pages`: a removed page is still in the file |
+| `0` | Command succeeded. For `--dry-run`, the preview completed without writing a PDF. |
+| `1` | Matches remain in the candidate output (not published) or the file passed to `verify`; for `apply-boxes`: failed text checks, no boxes found, text left under a box, or a mark that does not hide text; for `remove-pages`: a removed page is still in the file |
 | `2` | Error, e.g. missing file, encrypted PDF, invalid arguments |
 
 This makes the tool easy to use in scripts and CI pipelines.

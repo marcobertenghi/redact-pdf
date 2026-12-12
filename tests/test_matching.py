@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 from pathlib import Path
+from unittest.mock import patch
 
 import pymupdf
 import pytest
 
 from redact_pdf import redact_pdf, verify_pdf
-from redact_pdf.matching import TERM, email_domain_term, redact_text, term_matcher
+from redact_pdf.matching import TERM, PageText, email_domain_term, redact_text, term_matcher
 from tests.conftest import page_text
 
 
@@ -251,3 +252,36 @@ def test_verify_hyphenated_text_preserves_match_priority(tmp_path: Path) -> None
     # Both variants cover the same source characters. The original spelling wins.
     assert verify_pdf(src, ["Müller"], [r"Mül-\s+ler"], emails=False) == {1: ["Mül- ler"]}
     assert verify_pdf(src, ["Müller"], emails=False) == {1: ["Müller"]}
+
+
+def test_sparse_redaction_builds_geometry_only_for_candidate_pages(tmp_path: Path) -> None:
+    src = make_pdf(
+        tmp_path / "sparse.pdf",
+        ["Mül-", "ler"],
+        ["No matches here"],
+        ["ACME"],
+        ["Contact: jj@acme.ch"],
+    )
+    with patch("redact_pdf.core.PageText", wraps=PageText) as geometry:
+        report = redact_pdf(src, terms=["Müller"])
+    assert geometry.call_count == 3
+    assert report.hits == {1: {"Müller": 1}, 3: {"acme": 1}, 4: {"jj@acme.ch": 1}}
+    assert report.is_clean
+    assert "No matches here" in page_text(report.output)
+
+
+def test_preview_counts_terms_in_bookmarks_layers_and_hyphenated_text(tmp_path: Path) -> None:
+    src = make_pdf(tmp_path / "original.pdf", ["Mül-", "ler"], ["Acme"])
+    with pymupdf.open(src) as doc:
+        doc.set_toc([[1, "Reference to jj@acme.ch", 1]])
+        doc.add_ocg("Falcon")
+        doc.saveIncr()
+    terms = ["Müller", "Reference", "Falcon", "Missing"]
+    preview = redact_pdf(src, terms=terms, dry_run=True)
+    assert preview.dry_run and not preview.is_clean
+    assert not preview.output.exists()
+    report = redact_pdf(src, terms=terms)
+    assert preview.hits == report.hits == {1: {"Müller": 1}, 2: {"acme": 1}}
+    assert preview.bookmarks == report.bookmarks == 1
+    assert preview.hidden_text == report.hidden_text == {"Falcon": 1}
+    assert preview.unmatched_terms == report.unmatched_terms == {"Missing"}

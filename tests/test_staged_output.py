@@ -72,3 +72,14 @@ def test_hidden_image_decode_error_is_not_treated_as_clean(
     ):
         assert main(["verify", str(sample_pdf)]) == EXIT_ERROR
     assert "Could not verify hidden areas" in capsys.readouterr().err
+
+
+def test_unmarked_review_skips_cleanup(sample_pdf: Path, tmp_path: Path) -> None:
+    dst = tmp_path / "shared.pdf"
+    dst.write_bytes(b"previous")
+    with patch("redact_pdf.boxes.clean_and_save") as cleanup:
+        assert (
+            main(["apply-boxes", str(sample_pdf), str(dst), "--annotations-only"]) == EXIT_LEFTOVERS
+        )
+        cleanup.assert_not_called()
+    assert dst.read_bytes() == b"previous"

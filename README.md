@@ -49,15 +49,17 @@ Update with `uv tool upgrade redact-pdf`. Uninstall with `uv tool uninstall reda
 
 ## Recommended workflow
 
-### 1. Redact known text
+### 1. Preview and redact known text
 
 ```bash
-redact-pdf redact in.pdf -t "John Smith" -t "ACME"
-# Or keep your terms in a file, one per line:
+# Optional preview
+redact-pdf redact in.pdf -f terms.txt --dry-run
+
+# Write in_REDACTED.pdf
 redact-pdf redact in.pdf -f terms.txt
 ```
 
-Email addresses are included automatically. Check the report for names inferred from emails and pages containing images.
+Put one term per line in `terms.txt`, or pass terms directly with `-t "John Smith" -t "ACME"`. The preview lists match counts, names inferred from emails and pages with images. Both commands warn about literal terms they couldn’t find. Check the spelling and review those terms visually.
 
 ### 2. Review and mark what remains
 
@@ -68,24 +70,18 @@ Open `in_REDACTED.pdf` in Firefox and review the document, paying particular att
 
 Save as `reviewed.pdf` using **Save** (Ctrl+S), not **Print → Save to PDF**. The marks are still overlays at this point; the next step makes them permanent.
 
-### 3. Apply the manual marks
+### 3. Apply marks and verify the result
 
 ```bash
-redact-pdf apply-boxes reviewed.pdf --annotations-only
-# Writes reviewed_FINAL.pdf
+redact-pdf apply-boxes reviewed.pdf --annotations-only --source in.pdf -f terms.txt
+# Writes reviewed_FINAL.pdf once all checks pass
 ```
 
-`--annotations-only` processes Firefox's saved highlights and pen strokes while skipping the slower search through existing page drawings. Metadata cleanup, hidden-image cleanup and verification still run.
+Repeat the terms, regexes and email options from step 1. The tool checks the final PDF for leftover matches before publishing it. `--source` recovers the names and organisations inferred from the original emails.
 
-For boxes exported into page content by tools such as Xournal++, omit `--annotations-only`. See [manual box handling](docs/reference.md#apply-boxes-make-manual-boxes-real) for supported marks and mixed files. If the command reports no marks or a warning, resolve it before sharing.
+Use `--annotations-only` for Firefox highlights and pen strokes. Omit it for [boxes drawn into page content](docs/reference.md#apply-boxes-make-manual-boxes-real), including Xournal++ exports. If you made no manual marks, you can [verify the redacted PDF directly](docs/reference.md#verify-check-for-leftovers).
 
-### 4. Check the final PDF
-
-```bash
-redact-pdf verify reviewed_FINAL.pdf --source in.pdf -f terms.txt
-```
-
-Pass the same terms, regex patterns and email options as in step 1. The optional `--source in.pdf` also checks names and organisations inferred from the original email addresses. Open the final PDF and review it visually too: verification checks stored text and hidden image areas, not words visible inside images.
+Open the final PDF and review it visually, especially words inside images.
 
 ## More ways to use it
 
@@ -119,6 +115,8 @@ The input is never overwritten. For `redact`, `apply-boxes`, and `remove-pages`,
 - **Regexes follow the pattern you provide.** Add `(?i)` for case-insensitive matching. Use a regex for intentional substring matching, such as `-r "(?i)Smith"` to match within "Smithson".
 - **Email-derived names are best effort.** Check the report: a person's name can also be an ordinary word. Disable this behavior with `--no-email-names` or `--no-email-domains`; use `--no-email` to keep email addresses too.
 - **Comments and forms are merged into the page** before automatic redaction, so they are no longer editable. The [`--keep-annotations` option](docs/reference.md#comments-and-form-fields) has different redaction coverage.
+
+If a label matches a search rule, the tool uses a safe fallback. Verification flags matching text even when it looks like a label.
 
 For all options, label customization, exit codes and cleanup details, see the [command reference](docs/reference.md) or run `redact-pdf COMMAND --help`.
 

@@ -7,7 +7,8 @@ from __future__ import annotations
 
 import logging
 import re
-from collections.abc import Iterable, Mapping, Sequence
+from collections import Counter
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -41,6 +42,7 @@ from redact_pdf.matching import (
     redact_text,
     select,
     term_matcher,
+    variants_from_text,
 )
 from redact_pdf.metadata import MetadataReport, strip_metadata
 from redact_pdf.names import NameTerms, email_name_terms
@@ -94,6 +96,9 @@ class RedactionReport:
         leftovers: ``{page_number: [matched_text, ...]}`` found when re-checking
             the output. Page :data:`DOCUMENT_LEVEL` (0) collects matches outside
             the page text, e.g. in layer names. Should be empty.
+        unmatched_terms: Requested literals with no match, even inside a longer match.
+        dry_run: Whether this is a preview without a verified output.
+        page_count: Number of pages in the input.
         bookmarks: Number of bookmark (outline) titles that were redacted.
         hidden_text: ``{matched_text: count}`` redacted in strings outside the
             pages: layer names, page labels, link targets, form values, comments.
@@ -118,6 +123,9 @@ class RedactionReport:
     name_terms: dict[str, list[str]] = field(default_factory=dict)
     metadata: MetadataReport = field(default_factory=MetadataReport)
     hidden_images: int = 0
+    unmatched_terms: set[str] = field(default_factory=set)
+    dry_run: bool = False
+    page_count: int = 0
 
     @property
     def total(self) -> int:
@@ -126,8 +134,8 @@ class RedactionReport:
 
     @property
     def is_clean(self) -> bool:
-        """True if no search terms remain in the output's text layer."""
-        return not self.leftovers
+        """True if the saved output passed verification."""
+        return not self.dry_run and not self.leftovers
 
 
 def load_terms(path: str | Path) -> list[str]:
@@ -155,6 +163,7 @@ def redact_pdf(
     kind_labels: bool = True,
     scrub: bool = True,
     keep_annotations: bool = False,
+    dry_run: bool = False,
 ) -> RedactionReport:
     """Permanently remove terms and regex matches from a PDF.
 
@@ -197,6 +206,7 @@ def redact_pdf(
         scrub: Also remove links, attachments, scripts and other hidden content.
         keep_annotations: Keep annotations and form fields interactive instead
             of baking them. Their visible text is then not redacted.
+        dry_run: Preview matches and image pages without writing or verifying an output.
 
     Returns:
         A :class:`RedactionReport`.
@@ -211,37 +221,53 @@ def redact_pdf(
     matchers = build_matchers(terms, patterns, emails=emails)
     if not matchers:
         raise ValueError("Nothing to match: provide terms or patterns, or enable emails.")
-    check_output_path(src, dst)
+    if not dry_run:
+        check_output_path(src, dst)
 
-    labels = _labels(label, kind_labels)
-    replacements = {kind: text or UNLABELLED for kind, text in labels.items()}
-    report = RedactionReport(output=dst)
+    report = RedactionReport(output=dst, dry_run=dry_run)
+    report.unmatched_terms = {m.key for m in matchers if m.key is not None}
     with open_pdf(src) as doc:
+        report.page_count = doc.page_count
         if not keep_annotations:
             doc.bake(annots=True, widgets=True)
 
+        cached: list[tuple[str, ...]] = []
         if emails and (email_domains or email_names):
+            cached = _page_texts(doc)
             inferred, report.name_terms, report.domain_terms = _infer_email_terms(
-                doc, email_names=email_names, email_domains=email_domains
+                doc, cached, email_names=email_names, email_domains=email_domains
             )
             matchers.extend(inferred)
 
+        labels = _labels(label, kind_labels, matchers)
+        placeholder = "" if find_in_text(UNLABELLED, matchers) else UNLABELLED
+        replacements = {kind: text or placeholder for kind, text in labels.items()}
         for page in doc:
-            page_no = page.number + 1
-            text = PageText(page)
-            counts, covered = select(text.find(matchers))
-            for rect, kind in text.rects(covered):
-                _add_box(page, rect, labels[kind])
+            layouts = cached[page.number] if cached else ()
+            counts = _process_page(page, layouts, matchers, labels, report)
             if counts:
-                report.hits[page_no] = dict(counts)
-
-            # Deletes text under the boxes and blanks overlapping image pixels.
-            page.apply_redactions(images=REDACT_IMAGE_PIXELS)
-
+                report.hits[page.number + 1] = dict(counts)
             if n_images := len(page.get_images(full=True)):
-                report.image_pages[page_no] = n_images
+                report.image_pages[page.number + 1] = n_images
 
-        report.bookmarks = _redact_outline(doc, matchers, replacements)
+        cached.clear()
+
+        def replace_string(text: str) -> tuple[str, Counter[str]]:
+            return redact_text(text, matchers, replacements, unmatched=report.unmatched_terms)
+
+        if dry_run:
+            # Inspect the original strings before cleanup. Titles have their own count.
+            report.bookmarks = sum(bool(replace_string(entry[1])[1]) for entry in doc.get_toc())
+            outlines = set(doc.get_outline_xrefs())
+            preview: Counter[str] = Counter()
+            for xref, value in iter_object_strings(doc):
+                if xref not in outlines:
+                    _, matches = replace_string(value)
+                    preview.update(matches)
+            report.hidden_text = dict(preview)
+            return report
+
+        report.bookmarks = _redact_outline(doc, replace_string)
         # After redaction: a box blanks pixels only in that page's copy of an image.
         report.hidden_images = blank_hidden_image_areas(doc)
         # Serialise once to drop objects orphaned by baking and redaction, so the
@@ -249,11 +275,9 @@ def redact_pdf(
         data = doc.tobytes(garbage=4, deflate=True)
 
     with staged_output(dst) as staged:
-        report.metadata, hidden = clean_and_save(
-            data, staged, scrub=scrub, strings=lambda s: redact_text(s, matchers, replacements)
-        )
+        report.metadata, hidden = clean_and_save(data, staged, scrub=scrub, strings=replace_string)
         report.hidden_text = dict(hidden)
-        report.leftovers = _verify(staged, matchers, labels.values())
+        report.leftovers = _verify(staged, matchers)
         if report.is_clean:
             staged.replace(dst)
             logger.info("Wrote %s with %d redaction(s)", dst, report.total)
@@ -262,29 +286,46 @@ def redact_pdf(
     return report
 
 
-def _document_text(doc: pymupdf.Document) -> str:
-    """The text of all pages in order, then bookmark titles.
+def _process_page(
+    page: pymupdf.Page,
+    layouts: tuple[str, ...],
+    matchers: Sequence[Matcher],
+    labels: dict[str, str | None],
+    report: RedactionReport,
+) -> Counter[str]:
+    """Preview with plain text and build glyph boxes only for possible redactions."""
+    if report.dry_run:
+        variants = variants_from_text(layouts[0]) if layouts else page_text_variants(page)
+        hits = find_on_page(variants, matchers, unmatched=report.unmatched_terms)
+        return select(hits)[0]
 
-    Pages follow each other directly, so a name at the bottom of one page
-    stays next to an address at the top of the next. Hyphen-joined variants
-    come after all pages, so they don't come between two pages.
-    """
-    texts: list[str] = []
-    joined: list[str] = []
-    for page in doc.pages():
-        plain, *others = page_text_variants(page)
-        texts.append(plain.text)
-        joined.extend(variant.text for variant in others)
-    texts.extend(joined)
-    texts += [entry[1] for entry in doc.get_toc()]
-    return "\n".join(texts)
+    counts: Counter[str] = Counter()
+    # Search both layouts before paying for glyph geometry. The full search
+    # still decides which matches count and precisely where to put each box.
+    if not layouts or any(m.pattern.search(text) for text in layouts for m in matchers):
+        positioned = PageText(page)
+        counts, covered = select(positioned.find(matchers, unmatched=report.unmatched_terms))
+        for rect, kind in positioned.rects(covered):
+            _add_box(page, rect, labels[kind])
+
+    # Existing PDF redaction annotations can also need applying on a page with no hits.
+    page.apply_redactions(images=REDACT_IMAGE_PIXELS)
+    return counts
+
+
+def _page_texts(doc: pymupdf.Document) -> list[tuple[str, ...]]:
+    """Keep only the strings from discovery, without per-character mappings."""
+    return [tuple(v.text for v in page_text_variants(page)) for page in doc.pages()]
 
 
 def _infer_email_terms(
-    doc: pymupdf.Document, *, email_names: bool, email_domains: bool
+    doc: pymupdf.Document, pages: list[tuple[str, ...]], *, email_names: bool, email_domains: bool
 ) -> tuple[list[Matcher], dict[str, list[str]], dict[str, str]]:
-    """Discover names and domains document-wide, including those first seen on the last page."""
-    text = _document_text(doc)
+    """Discover names document-wide. Keep adjacent pages together for split headers."""
+    texts = [page[0] for page in pages]
+    texts.extend(joined for page in pages for joined in page[1:])
+    texts.extend(entry[1] for entry in doc.get_toc())
+    text = "\n".join(texts)
     names = email_name_terms(text) if email_names else NameTerms()
     domains = _domain_terms(text) if email_domains else {}
     matchers = names.matchers + [term_matcher(term, kind=ORG) for term in domains]
@@ -300,22 +341,28 @@ def _domain_terms(text: str) -> dict[str, str]:
     return terms
 
 
-def _labels(label: str | None, kind_labels: bool) -> dict[str, str | None]:
-    """The box label for each kind of match."""
+def _labels(
+    label: str | None, kind_labels: bool, matchers: Sequence[Matcher]
+) -> dict[str, str | None]:
+    """Avoid writing a search target back into the document as a label."""
     labels: dict[str, str | None] = dict.fromkeys((TERM, EMAIL, NAME, ORG), label)
     if label is not None and kind_labels:
         labels.update(KIND_LABELS)
+    fallback = None if find_in_text(DEFAULT_LABEL, matchers) else DEFAULT_LABEL
+    for kind, text in labels.items():
+        if text and find_in_text(text, matchers):
+            labels[kind] = fallback
     return labels
 
 
 def _redact_outline(
-    doc: pymupdf.Document, matchers: Sequence[Matcher], replacements: Mapping[str, str]
+    doc: pymupdf.Document, replace_string: Callable[[str], tuple[str, Counter[str]]]
 ) -> int:
     """Replace matches in bookmark titles. Returns the number of changed titles."""
     toc = doc.get_toc(simple=False)
     changed = 0
     for entry in toc:
-        title, counts = redact_text(entry[1], matchers, replacements)
+        title, counts = replace_string(entry[1])
         if counts:
             entry[1] = title
             changed += 1
@@ -355,9 +402,9 @@ def verify_pdf(
 
     Checks the text of every page, and every text string and XMP packet
     outside the pages (reported under page :data:`DOCUMENT_LEVEL`, 0).
-    Email addresses are checked too unless ``emails=False``. Matches inside a
-    redaction label (e.g. a term like "act" inside "REDACTED") are ignored:
-    inside ``label``, and inside EMAIL, NAME and ORG. Text inside images is
+    Email addresses are checked too unless ``emails=False``. The ``label``
+    parameter is accepted for compatibility. Even text identical to a label
+    is reported if it matches a search target. Text inside images is
     not checked, but images with content in areas no page shows are reported
     as :data:`HIDDEN_IMAGE` on their pages.
 
@@ -369,6 +416,29 @@ def verify_pdf(
     Returns:
         ``{page_number: [matched_text, ...]}``; empty if clean.
     """
+    matchers = verification_matchers(
+        terms,
+        patterns,
+        source=source,
+        emails=emails,
+        email_names=email_names,
+        email_domains=email_domains,
+        keep_annotations=keep_annotations,
+    )
+    return _verify(Path(path), matchers)
+
+
+def verification_matchers(
+    terms: Iterable[str],
+    patterns: Iterable[str | re.Pattern[str]],
+    *,
+    source: str | Path | None,
+    emails: bool,
+    email_names: bool,
+    email_domains: bool,
+    keep_annotations: bool,
+) -> list[Matcher]:
+    """Build the same checks for standalone verification and manual review."""
     matchers = build_matchers(terms, patterns, emails=emails)
     if source is not None:
         with open_pdf(Path(source)) as doc:
@@ -376,33 +446,33 @@ def verify_pdf(
                 if not keep_annotations:
                     doc.bake(annots=True, widgets=True)
                 inferred, _, _ = _infer_email_terms(
-                    doc, email_names=email_names, email_domains=email_domains
+                    doc, _page_texts(doc), email_names=email_names, email_domains=email_domains
                 )
                 matchers.extend(inferred)
-    return _verify(Path(path), matchers, (label, *KIND_LABELS.values()))
+    return matchers
 
 
-def _verify(
-    path: Path, matchers: Sequence[Matcher], labels: Iterable[str | None]
-) -> dict[int, list[str]]:
-    """Matches left in ``path``, ignoring those inside one of ``labels``."""
-    on_pages = {label for label in labels if label}
-    found: dict[int, list[str]] = {}
+def _verify(path: Path, matchers: Sequence[Matcher]) -> dict[int, list[str]]:
+    """Check the saved PDF without relying on label text as proof of redaction."""
     with open_pdf(path) as doc:
-        for page in doc:
-            hits = find_on_page(page_text_variants(page), matchers, protect=on_pages)
-            if hits:
-                found[page.number + 1] = sorted({hit.name for hit in hits})
+        found = text_leftovers(doc, matchers)
         for page_no in hidden_image_pages(doc):
             found.setdefault(page_no, []).append(HIDDEN_IMAGE)
+    return found
 
-        outside = {
-            name
-            for _, text in _document_level_text(doc)
-            for name, *_ in find_in_text(text, matchers, protect=on_pages | {UNLABELLED})
-        }
-        if outside:
-            found[DOCUMENT_LEVEL] = sorted(outside)
+
+def text_leftovers(doc: pymupdf.Document, matchers: Sequence[Matcher]) -> dict[int, list[str]]:
+    """Check page text and document strings on an already opened candidate."""
+    found: dict[int, list[str]] = {}
+    for page in doc.pages():
+        hits = find_on_page(page_text_variants(page), matchers)
+        if hits:
+            found[page.number + 1] = sorted({hit.name for hit in hits})
+    outside = {
+        name for _, text in _document_level_text(doc) for name, *_ in find_in_text(text, matchers)
+    }
+    if outside:
+        found[DOCUMENT_LEVEL] = sorted(outside)
     return found
 
 

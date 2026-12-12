@@ -97,19 +97,25 @@ def hidden_image_pages(doc: pymupdf.Document) -> dict[int, int]:
 def _placements(doc: pymupdf.Document) -> _Placements:
     """Where each image is drawn, as the visible part of the image's unit square.
 
-    MuPDF's text page lists every drawn image with its size, its transform
-    and its visible box, clipped by clip paths and the page. The image's
-    xref is found by its size, which is nearly always unique; only when two
-    images share a size are their contents compared, which is slow.
+    A scan often has one image per page, all the same size. Match against
+    the current page's resources first. Compare pixels when the dimensions
+    are ambiguous or the drawing may be an inline image.
     """
-    by_size = _xrefs_by_size(doc)
     digest_of: dict[int, bytes] = {}
     found: _Placements = defaultdict(list)
     for page in doc.pages():
         # Most pages have no image, and asking MuPDF where images are drawn
         # means interpreting the whole page.
-        if not page.get_images(full=True):
+        resources = page.get_images(full=True)
+        if not resources:
             continue
+        by_size: dict[tuple[int, int], set[int]] = defaultdict(set)
+        for xref, _, width, height, *_ in resources:
+            if xref > 0:
+                by_size[width, height].add(xref)
+        # Inline images have no xref and can share a size with a resource.
+        # Form XObjects have their own streams, so check their images by digest too.
+        check_digest = bool(page.get_xobjects()) or b"BI" in page.read_contents()
         # The clip flag makes the reported box the visible one. Box and
         # transform must come from the same list: block numbers differ
         # between PyMuPDF's outputs.
@@ -118,18 +124,30 @@ def _placements(doc: pymupdf.Document) -> _Placements:
         )
         hashed: dict[int, bytes] | None = None
         for info in textpage.extractIMGINFO():
-            candidates = by_size.get((info["width"], info["height"]), [])
-            if len(candidates) > 1:  # same size: tell them apart by content
-                if hashed is None:
-                    hashed = {
-                        i["number"]: i["digest"] for i in textpage.extractIMGINFO(hashes=True)
-                    }
-                for xref in candidates:
-                    if xref not in digest_of:
-                        digest_of[xref] = pymupdf.Pixmap(doc, xref).digest
-                candidates = [x for x in candidates if digest_of[x] == hashed[info["number"]]][:1]
-            xref = candidates[0] if candidates else 0  # 0: inline image
-            if xref <= 0 or _is_stencil(doc, xref):
+            candidates = by_size.get((info["width"], info["height"]))
+            if not candidates:
+                continue  # inline image
+            if len(candidates) == 1 and not check_digest:
+                xref = next(iter(candidates))
+            else:
+                try:
+                    if hashed is None:
+                        hashed = {
+                            i["number"]: i["digest"] for i in textpage.extractIMGINFO(hashes=True)
+                        }
+                    for xref in candidates:
+                        if xref not in digest_of:
+                            digest_of[xref] = pymupdf.Pixmap(doc, xref).digest
+                except (RuntimeError, ValueError) as exc:
+                    raise RedactionError(
+                        f"Could not identify images on page {page.number + 1}: {exc}"
+                    ) from exc
+                digest = hashed[info["number"]]
+                matches = [x for x in candidates if digest_of[x] == digest]
+                if not matches:
+                    continue  # inline image
+                xref = min(matches)
+            if _is_stencil(doc, xref):
                 continue
             matrix = pymupdf.Matrix(info["transform"])
             if abs(matrix.a * matrix.d - matrix.b * matrix.c) < 1e-9:
@@ -138,24 +156,6 @@ def _placements(doc: pymupdf.Document) -> _Placements:
             unit = (visible * ~matrix).normalize() if not visible.is_empty else pymupdf.Rect()
             found[xref].append((page.number + 1, unit & pymupdf.Rect(0, 0, 1, 1)))
     return dict(found)
-
-
-def _xrefs_by_size(doc: pymupdf.Document) -> dict[tuple[int, int], list[int]]:
-    """``{(width, height): [xref, ...]}`` of images that can be drawn (not soft masks)."""
-    images, masks = [], set()
-    for xref in range(1, doc.xref_length()):
-        if doc.xref_get_key(xref, "Subtype")[1] != "/Image":
-            continue
-        images.append(xref)
-        if (smask := _smask(doc, xref)) is not None:
-            masks.add(smask)
-    sizes: dict[tuple[int, int], list[int]] = defaultdict(list)
-    for xref in images:
-        if xref not in masks:
-            width, height = (doc.xref_get_key(xref, k)[1] for k in ("Width", "Height"))
-            if width.isdigit() and height.isdigit():
-                sizes[(int(width), int(height))].append(xref)
-    return dict(sizes)
 
 
 def _covers_all(unit: pymupdf.Rect, tolerance: float = 1e-3) -> bool:

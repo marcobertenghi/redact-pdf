@@ -28,14 +28,16 @@ like boxes but would leave the text readable.
 from __future__ import annotations
 
 import logging
+import re
 from collections import defaultdict
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 import pymupdf
 
+from redact_pdf.core import text_leftovers, verification_matchers
 from redact_pdf.document import (
     REDACT_IMAGE_PIXELS,
     check_output_path,
@@ -83,6 +85,7 @@ class BoxReport:
             strokes, not rectangular). Not applied; check these pages.
         leftovers: ``{page_number: count}`` of boxes with text still under
             them after applying. Should be empty.
+        text_leftovers: Optional text check results by page (0 for document strings).
         metadata: What was removed from the file.
         hidden_images: Number of images whose areas that no page shows
             (cropped off, or off the page) were blanked.
@@ -98,6 +101,7 @@ class BoxReport:
     metadata: MetadataReport = field(default_factory=MetadataReport)
     hidden_images: int = 0
     image_leftovers: dict[int, int] = field(default_factory=dict)
+    text_leftovers: dict[int, list[str]] = field(default_factory=dict)
 
     @property
     def total(self) -> int:
@@ -109,7 +113,11 @@ class BoxReport:
         """True if boxes were applied, nothing remains under them, no
         box-like shape was ignored and no image keeps hidden content."""
         return (
-            self.total > 0 and not self.leftovers and not self.ignored and not self.image_leftovers
+            self.total > 0
+            and not self.leftovers
+            and not self.ignored
+            and not self.image_leftovers
+            and not self.text_leftovers
         )
 
 
@@ -136,6 +144,13 @@ def apply_boxes(
     *,
     scrub: bool = True,
     annotations_only: bool = False,
+    source: str | Path | None = None,
+    terms: Iterable[str] = (),
+    patterns: Iterable[str | re.Pattern[str]] = (),
+    emails: bool = True,
+    email_names: bool = True,
+    email_domains: bool = True,
+    keep_annotations: bool = False,
 ) -> BoxReport:
     """Delete the content under boxes drawn during manual review.
 
@@ -154,6 +169,13 @@ def apply_boxes(
             and ink strokes. Skip detection of boxes drawn into page content,
             including boxes left by earlier automatic redactions. Each ink
             stroke still becomes its own box. Cleanup and verification still run.
+        source: Original PDF for email-derived names and organisations.
+        terms: Literal terms to check before publication.
+        patterns: Regexes to check before publication.
+        emails: Include email addresses when source, terms or patterns enable text checks.
+        email_names: Infer person names from the source.
+        email_domains: Infer organisations from the source.
+        keep_annotations: Match how the original redaction handled source annotations.
 
     Returns:
         A :class:`BoxReport`. Check :attr:`BoxReport.is_clean`.
@@ -161,7 +183,8 @@ def apply_boxes(
     src = Path(input_path)
     dst = Path(output_path) if output_path is not None else default_output_path(src, APPLIED_SUFFIX)
     check_output_path(src, dst)
-
+    if source is not None:
+        check_output_path(Path(source), dst)
     report = BoxReport(output=dst)
     hidden: dict[int, list[set[_Char]]] = {}  # per page, per box: characters to remove
     with open_pdf(src) as doc:
@@ -169,6 +192,23 @@ def apply_boxes(
         # drawings. The rest (comments, form fields) become page content, so
         # an opaque text box over text is then found like a drawn box.
         marked = {page.number + 1: _annotation_boxes(page) for page in doc}
+        if annotations_only and not any(marked.values()):
+            return report
+        terms, patterns = list(terms), list(patterns)
+        matchers = []
+        if source is not None or terms or patterns:
+            matchers = verification_matchers(
+                terms,
+                patterns,
+                source=source,
+                emails=emails,
+                email_names=email_names,
+                email_domains=email_domains,
+                keep_annotations=keep_annotations,
+            )
+            if not matchers:
+                raise ValueError("Nothing to verify: provide terms or patterns, or enable emails.")
+
         doc.bake(annots=True, widgets=True)
 
         for page in doc:
@@ -192,9 +232,11 @@ def apply_boxes(
 
     with staged_output(dst) as staged:
         report.metadata, _ = clean_and_save(data, staged, scrub=scrub)
-        report.leftovers = _check(staged, hidden)
         with open_pdf(staged) as out:
+            report.leftovers = _check(out, hidden)
             report.image_leftovers = hidden_image_pages(out)
+            if matchers:
+                report.text_leftovers = text_leftovers(out, matchers)
         if report.is_clean:
             staged.replace(dst)
             logger.info("Wrote %s with %d box(es) applied", dst, report.total)
@@ -478,16 +520,15 @@ def _hidden_chars(chars: set[_Char], rect: pymupdf.Rect) -> set[_Char]:
     }
 
 
-def _check(path: Path, hidden: dict[int, list[set[_Char]]]) -> dict[int, int]:
+def _check(doc: pymupdf.Document, hidden: dict[int, list[set[_Char]]]) -> dict[int, int]:
     """``{page_number: boxes whose hidden characters are still in place}``.
 
     Compares exact characters and positions: text next to a box that moved
     sideways when its neighbours were removed does not count.
     """
     leftovers: dict[int, int] = {}
-    with open_pdf(path) as doc:
-        for page_no, per_box in hidden.items():
-            remaining = _chars(doc[page_no - 1])
-            if count := sum(1 for chars in per_box if chars & remaining):
-                leftovers[page_no] = count
+    for page_no, per_box in hidden.items():
+        remaining = _chars(doc[page_no - 1])
+        if count := sum(1 for chars in per_box if chars & remaining):
+            leftovers[page_no] = count
     return leftovers

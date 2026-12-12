@@ -9,7 +9,7 @@ import pymupdf
 import pytest
 
 from redact_pdf import apply_boxes, redact_pdf
-from redact_pdf.cli import EXIT_LEFTOVERS, EXIT_OK, main
+from redact_pdf.cli import EXIT_ERROR, EXIT_LEFTOVERS, EXIT_OK, main
 from tests.conftest import page_text
 
 BLACK, WHITE, RED = (0, 0, 0), (1, 1, 1), (1, 0, 0)
@@ -323,3 +323,54 @@ def test_grid_keeps_overlaps_at_cell_edges_and_outside_page() -> None:
             assert {other.seqno for other in nearby if _overlaps(item.rect, other.rect)} == {
                 other.seqno for other in items if _overlaps(item.rect, other.rect)
             }
+
+
+def test_combined_verification_checks_candidate_before_publish(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    reviewed = annotated_pdf(tmp_path / "reviewed.pdf")
+    original = tmp_path / "original.pdf"
+    with pymupdf.open() as doc:
+        doc.new_page().insert_text((72, 72), "Untouched Person <up@acme.ch>")
+        doc.save(original)
+    dst = tmp_path / "shared.pdf"
+    dst.write_bytes(b"prior export")
+    terms = tmp_path / "terms.txt"
+    terms.write_text("Fabio Bally\n", encoding="utf-8")
+    args = [
+        "apply-boxes",
+        str(reviewed),
+        str(dst),
+        "--annotations-only",
+        "--source",
+        str(original),
+        "-f",
+        str(terms),
+    ]
+    assert main(args) == EXIT_LEFTOVERS
+    assert "Untouched" in capsys.readouterr().out
+    assert dst.read_bytes() == b"prior export"
+    assert main([*args, "--no-email-names", "-r", "[0-9]{4}"]) == EXIT_LEFTOVERS
+    assert dst.read_bytes() == b"prior export"
+    assert main([*args, "--no-email-names"]) == EXIT_OK
+    assert "Fabio" not in page_text(dst)
+    assert not list(tmp_path.glob(".redact-pdf-*"))
+
+
+def test_combined_verification_checks_outside_page_text(tmp_path: Path) -> None:
+    src = annotated_pdf(tmp_path / "reviewed.pdf")
+    with pymupdf.open(src) as doc:
+        doc.set_toc([[1, "Falcon", 1]])
+        doc.saveIncr()
+    report = apply_boxes(src, annotations_only=True, terms=["Falcon"])
+    assert report.text_leftovers == {0: ["Falcon"]}
+    assert not report.is_clean and not report.output.exists()
+
+
+def test_combined_verification_protects_original(sample_pdf: Path, tmp_path: Path) -> None:
+    src = annotated_pdf(tmp_path / "reviewed.pdf")
+    before = sample_pdf.read_bytes()
+    assert (
+        main(["apply-boxes", str(src), str(sample_pdf), "--source", str(sample_pdf)]) == EXIT_ERROR
+    )
+    assert sample_pdf.read_bytes() == before

@@ -191,3 +191,44 @@ def test_verify_uses_source_after_manual_edits(sample_pdf: Path, tmp_path: Path)
     assert main([*check, "--no-email", "-t", "Smith"]) == EXIT_LEFTOVERS
     assert main(["verify", str(reviewed), "--source", str(tmp_path / "missing.pdf")]) == EXIT_ERROR
     assert sample_pdf.read_bytes() == before
+
+
+def test_missing_terms_warn_without_failing(
+    sample_pdf: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    with pymupdf.open(sample_pdf) as doc:
+        doc.set_toc([[1, "BookmarkOnly", 1]])
+        doc.add_ocg("LayerOnly")
+        doc.saveIncr()
+    terms = tmp_path / "terms.txt"
+    terms.write_text("John Smith\nJohn\nBookmarkOnly\nLayerOnly\nACMEE\n", encoding="utf-8")
+    assert main(["redact", str(sample_pdf), "-f", str(terms), "-t", "Missing"]) == EXIT_OK
+    error = capsys.readouterr().err
+    assert "no matches for these terms: 'ACMEE', 'Missing'" in error
+    assert "John" not in error and "Only" not in error
+    assert main(["verify", str(sample_pdf), "-t", "  ", "--no-email"]) == EXIT_ERROR
+
+
+def test_dry_run_previews_without_writing(
+    sample_pdf: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    dst = tmp_path / "prior.pdf"
+    dst.write_bytes(b"prior export")
+    before = sample_pdf.read_bytes()
+    args = ["--dry-run", "-t", "Contract", "-t", "Absent"]
+    assert main(["redact", str(sample_pdf), str(dst), *args]) == EXIT_OK
+    output = capsys.readouterr()
+    assert "Dry run" in output.out and "2 pages" in output.out
+    assert "names from john.smith@acme.de" in output.out
+    assert "pages with images: 1" in output.out
+    assert "'Contract' x1" in output.out
+    assert "Absent" in output.err
+    assert dst.read_bytes() == b"prior export"
+    assert sample_pdf.read_bytes() == before
+    assert not list(tmp_path.glob(".redact-pdf-*"))
+
+
+def test_batch_dry_run_does_not_create_output_directory(sample_pdf: Path, tmp_path: Path) -> None:
+    dst = tmp_path / "absent"
+    assert main(["redact", str(sample_pdf.parent), str(dst), "--dry-run"]) == EXIT_OK
+    assert not dst.exists()

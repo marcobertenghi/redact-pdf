@@ -6,6 +6,7 @@ import argparse
 import logging
 import re
 import sys
+from collections import Counter
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -77,6 +78,11 @@ def _configure_redact(parser: argparse.ArgumentParser) -> None:
     )  # fmt: skip
     _add_match_args(parser)
     parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="preview matches and image pages without writing a PDF",
+    )
+    parser.add_argument(
         "--label", default=DEFAULT_LABEL,
         help=f"text inside the boxes of your terms and regexes (default: {DEFAULT_LABEL}); "
         f"emails and the names taken from them are labelled {_KIND_LABELS}",
@@ -95,8 +101,7 @@ def _configure_redact(parser: argparse.ArgumentParser) -> None:
     )  # fmt: skip
 
 
-def _configure_verify(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("input", type=Path, help="PDF file to check")
+def _add_verification_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--source", type=Path, metavar="ORIGINAL.pdf",
         help="also check names and organisations inferred from emails in the original PDF",
@@ -106,14 +111,20 @@ def _configure_verify(parser: argparse.ArgumentParser) -> None:
         help="match a redact run that kept source annotations and form fields interactive",
     )  # fmt: skip
     _add_match_args(parser)
+
+
+def _configure_verify(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("input", type=Path, help="PDF file to check")
+    _add_verification_args(parser)
     parser.add_argument(
         "--label", default=DEFAULT_LABEL,
-        help=f"label used during redaction, if not {DEFAULT_LABEL} (ignored like {_KIND_LABELS})",
+        help="accepted for compatibility; matching label text is also reported",
     )  # fmt: skip
 
 
 def _configure_apply_boxes(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("input", type=Path, help="the reviewed PDF")
+    _add_verification_args(parser)
     parser.add_argument(
         "--annotations-only", action="store_true",
         help="apply only annotation marks (e.g. Firefox blots); skip drawn-box detection for speed",
@@ -179,7 +190,7 @@ def build_parser() -> argparse.ArgumentParser:
         description=(
             "Delete the text, image pixels and drawings under boxes drawn during manual "
             "review (filled shapes, e.g. from Xournal++, or annotations from a PDF viewer). "
-            "Pages are not converted to images. "
+            "Supply --source, -t, -f or -r to verify text before publishing. "
             f"OUTPUT defaults to <input>{APPLIED_SUFFIX}.pdf."
         ),
     )
@@ -206,7 +217,7 @@ def _collect_terms(args: argparse.Namespace) -> list[str]:
     terms: list[str] = list(args.term)
     if args.terms_file:
         terms.extend(load_terms(args.terms_file))
-    return terms
+    return [term for term in terms if term.strip()]
 
 
 def _where(page: int) -> str:
@@ -217,17 +228,31 @@ def _counts(items: dict[str, int]) -> str:
     return ", ".join(f"{text!r} x{n}" for text, n in items.items())
 
 
-def _print_report(report: RedactionReport) -> None:
-    print(f"{report.output}: {report.total} redaction(s)")
+def _print_report(report: RedactionReport, src: Path) -> None:
+    if report.dry_run:
+        print(
+            f"Dry run for {src} ({report.page_count} pages): "
+            f"{report.total} planned page redaction(s)"
+        )
+    else:
+        print(f"{report.output}: {report.total} redaction(s)")
     if report.domain_terms:
         found = ", ".join(f"{t!r} (from {e})" for t, e in report.domain_terms.items())
         print(f"  email domains: {found}")
     for address, names in report.name_terms.items():
         print(f"  names from {address}: {', '.join(map(repr, names))}")
-    for page, items in sorted(report.hits.items()):
-        print(f"  page {page}: {_counts(items)}")
+    if report.dry_run:
+        totals: Counter[str] = Counter()
+        for items in report.hits.values():
+            totals.update(items)
+        for name, count in totals.most_common():
+            print(f"  {name!r} x{count}")
+    else:
+        for page, items in sorted(report.hits.items()):
+            print(f"  page {page}: {_counts(items)}")
     if report.bookmarks:
-        print(f"  bookmarks: {report.bookmarks} title(s) redacted")
+        action = "matched" if report.dry_run else "redacted"
+        print(f"  bookmarks: {report.bookmarks} title(s) {action}")
     if report.hidden_text:
         print(f"  outside page text: {_counts(report.hidden_text)}")
     if report.metadata:
@@ -235,8 +260,14 @@ def _print_report(report: RedactionReport) -> None:
     if report.hidden_images:
         print(f"  image areas no page shows, blanked: {report.hidden_images} image(s)")
     if report.image_pages:
-        pages = ", ".join(f"{p} ({n} img)" for p, n in sorted(report.image_pages.items()))
+        if report.dry_run:
+            pages = _ranges(sorted(report.image_pages))
+        else:
+            pages = ", ".join(f"{p} ({n} img)" for p, n in sorted(report.image_pages.items()))
         print(f"  review manually, pages with images: {pages}")
+    if report.unmatched_terms:
+        missing = ", ".join(map(repr, sorted(report.unmatched_terms)))
+        print(f"  WARNING no matches for these terms: {missing} ({src})", file=sys.stderr)
     for page, remaining in sorted(report.leftovers.items()):
         print(f"  WARNING {_where(page)}: still found {', '.join(remaining)}")
 
@@ -280,10 +311,10 @@ def _cmd_redact(args: argparse.Namespace) -> int:
             emails=args.emails, email_domains=args.email_domains,
             email_names=args.email_names,
             label=label, kind_labels=not args.single_label, scrub=not args.no_scrub,
-            keep_annotations=args.keep_annotations,
+            keep_annotations=args.keep_annotations, dry_run=args.dry_run,
         )  # fmt: skip
-        _print_report(report)
-        if not report.is_clean:
+        _print_report(report, src)
+        if not report.dry_run and not report.is_clean:
             _not_published()
             exit_code = EXIT_LEFTOVERS
     return exit_code
@@ -374,13 +405,28 @@ def _print_box_report(report: BoxReport, *, annotations_only: bool = False) -> N
         )
     for page, n in sorted(report.leftovers.items()):
         print(f"  WARNING page {page}: text still under {n} box(es)")
+    for page, remaining in sorted(report.text_leftovers.items()):
+        print(f"  WARNING {_where(page)}: still found {', '.join(remaining)}")
     for page, n in sorted(report.image_leftovers.items()):
         print(f"  WARNING page {page}: {n} image(s) still have content no page shows")
 
 
 def _cmd_apply_boxes(args: argparse.Namespace) -> int:
+    terms = _collect_terms(args)
+    if (args.term or args.terms_file) and not terms and not args.regex and not args.source:
+        raise ValueError("No terms to verify: check your terms file or -t options.")
     report = apply_boxes(
-        args.input, args.output, scrub=not args.no_scrub, annotations_only=args.annotations_only
+        args.input,
+        args.output,
+        scrub=not args.no_scrub,
+        annotations_only=args.annotations_only,
+        terms=terms,
+        patterns=args.regex,
+        source=args.source,
+        emails=args.emails,
+        email_names=args.email_names,
+        email_domains=args.email_domains,
+        keep_annotations=args.keep_annotations,
     )
     _print_box_report(report, annotations_only=args.annotations_only)
     if not report.is_clean:
