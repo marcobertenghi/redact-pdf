@@ -59,6 +59,15 @@ def test_remove_pages_with_failed_check_preserves_destination(tmp_path: Path) ->
     assert not list(tmp_path.glob(".redact-pdf-*"))
 
 
+def test_remove_pages_rejects_remaining_image_data(split_scan: Path, tmp_path: Path) -> None:
+    dst = tmp_path / "shared.pdf"
+    dst.write_bytes(b"prior export")
+    with patch("redact_pdf.pages.blank_hidden_image_areas", return_value=0):
+        assert main(["remove-pages", str(split_scan), "1", str(dst)]) == EXIT_LEFTOVERS
+    assert dst.read_bytes() == b"prior export"
+    assert not list(tmp_path.glob(".redact-pdf-*"))
+
+
 def test_hidden_image_decode_error_is_not_treated_as_clean(
     sample_pdf: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:

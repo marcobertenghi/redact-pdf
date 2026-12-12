@@ -35,6 +35,7 @@ from redact_pdf.matching import (
     Matcher,
     PageText,
     build_matchers,
+    email_address,
     email_domain_term,
     find_in_text,
     find_on_page,
@@ -140,7 +141,7 @@ class RedactionReport:
 
 def load_terms(path: str | Path) -> list[str]:
     """Read one term per line, ignoring blank lines and ``#`` comments."""
-    lines = Path(path).read_text(encoding="utf-8").splitlines()
+    lines = Path(path).read_text(encoding="utf-8-sig").splitlines()
     return [s for line in lines if (s := line.strip()) and not s.startswith("#")]
 
 
@@ -324,7 +325,8 @@ def _infer_email_terms(
     """Discover names document-wide. Keep adjacent pages together for split headers."""
     texts = [page[0] for page in pages]
     texts.extend(joined for page in pages for joined in page[1:])
-    texts.extend(entry[1] for entry in doc.get_toc())
+    # Like page text, each bookmark needs a hard boundary before the next one.
+    texts.extend(entry[1] + "\n" for entry in doc.get_toc())
     text = "\n".join(texts)
     names = email_name_terms(text) if email_names else NameTerms()
     domains = _domain_terms(text) if email_domains else {}
@@ -336,8 +338,9 @@ def _domain_terms(text: str) -> dict[str, str]:
     """``{organisation name: first email it came from}``."""
     terms: dict[str, str] = {}
     for m in EMAIL_PATTERN.finditer(text):
-        if (term := email_domain_term(m.group(0))) is not None:
-            terms.setdefault(term, m.group(0))
+        address = email_address(m)
+        if (term := email_domain_term(address)) is not None:
+            terms.setdefault(term, address)
     return terms
 
 

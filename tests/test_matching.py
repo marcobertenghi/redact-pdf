@@ -178,6 +178,56 @@ def test_email_domain_term(address: str, term: str | None) -> None:
     assert email_domain_term(address) == term
 
 
+@pytest.mark.parametrize(
+    "lines",
+    [
+        ["jane.parker@", "acme.ch"],
+        ["jane.parker", "@acme.ch"],
+        ["jane.", "parker@acme.ch"],
+        ["jane", ".parker@acme.ch"],
+        ["jane.parker@acme.", "ch"],
+        ["jane.parker@acme", ".ch"],
+        ["jane.", "parker@", "acme.", "ch"],
+    ],
+)
+def test_wrapped_email_matches_and_infers_across_pages(tmp_path: Path, lines: list[str]) -> None:
+    address = "jane.parker@acme.ch"
+    src = make_pdf(tmp_path / "mail.pdf", ["Parker at ACME"], ["Before", *lines, "After"])
+    assert verify_pdf(src) == {2: [address]}
+    preview = redact_pdf(src, dry_run=True)
+    report = redact_pdf(src, label=None)
+    assert preview.hits == report.hits == {1: {"parker": 1, "acme": 1}, 2: {address: 1}}
+    assert preview.domain_terms == report.domain_terms == {"acme": address}
+    assert preview.name_terms == report.name_terms == {address: ["jane parker", "jane", "parker"]}
+    assert page_text(report.output).split() == ["at", "Before", "After"]
+    reviewed = make_pdf(tmp_path / "reviewed.pdf", ["Parker at ACME"])
+    assert verify_pdf(reviewed, source=src) == {1: ["acme", "parker"]}
+
+
+def test_wrapped_email_respects_neighbouring_sentences_and_opt_out(tmp_path: Path) -> None:
+    src = make_pdf(
+        tmp_path / "mail.pdf",
+        ["Thanks.", "jane.parker@acme.ch.", "Next paragraph.", "jo@", "sample.ch"],
+    )
+    report = redact_pdf(src, label=None)
+    assert report.hits == {1: {"jane.parker@acme.ch": 1, "jo@sample.ch": 1}}
+    text = page_text(report.output)
+    assert "Thanks." in text and "Next paragraph." in text
+    disabled = redact_pdf(src, terms=["Thanks"], emails=False)
+    assert "jo@\nsample.ch" in page_text(disabled.output)
+    assert verify_pdf(src, patterns=[r"jo@sample\.ch"], emails=False) == {}
+
+
+def test_wrapped_email_display_name_and_page_boundary(tmp_path: Path) -> None:
+    src = make_pdf(
+        tmp_path / "mail.pdf", ["From: Ada Fraser <af@", "acme.ch>", "other@"], ["abc.ch"]
+    )
+    report = redact_pdf(src)
+    assert report.name_terms == {"af@acme.ch": ["Ada Fraser", "Ada", "Fraser"]}
+    assert report.domain_terms == {"acme": "af@acme.ch"}
+    assert "Fraser" not in page_text(report.output)
+
+
 def test_domain_from_later_page_redacts_earlier_page(tmp_path: Path) -> None:
     src = make_pdf(
         tmp_path / "in.pdf",

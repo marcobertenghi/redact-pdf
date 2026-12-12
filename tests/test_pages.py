@@ -22,6 +22,23 @@ def page_texts(path: Path) -> list[str]:
         return [page.get_text().strip() for page in doc]
 
 
+@pytest.mark.parametrize("scrub", [True, False])
+def test_remove_page_blanks_its_half_of_shared_scan(split_scan: Path, scrub: bool) -> None:
+    with pymupdf.open(split_scan) as doc:
+        kept = doc[1].get_pixmap().digest
+        original = pymupdf.Pixmap(doc, doc[0].get_images()[0][0])
+        assert min(original.samples[: 1100 * original.stride]) < 255
+
+    report = remove_pages(split_scan, "1", scrub=scrub)
+    assert report.is_clean
+    with pymupdf.open(report.output) as doc:
+        assert len(doc) == 1 and doc[0].get_pixmap().digest == kept
+        [image] = doc[0].get_images()
+        scan = pymupdf.Pixmap(doc, image[0])
+        assert scan.samples[: 1100 * scan.stride] == b"\xff" * (1100 * scan.stride)
+    assert report.hidden_images == 1
+
+
 def book(path: Path, pages: int = 10) -> Path:
     """Pages "Page 1".."Page N", each with a unique word, labels, bookmarks,
     a link, an image only on page 5 and an image shared by pages 1 and 5."""

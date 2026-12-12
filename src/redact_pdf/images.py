@@ -33,8 +33,7 @@ HIDDEN_IMAGE = "image content outside the visible page"
 """Reported by verification for images with content no page shows."""
 
 _KEEP = 2  # px kept around the visible area, so resampling at its edge is unchanged
-_JPEG_EDGE = 16  # px ignored around the visible area when checking: JPEG ringing
-_UNIFORM = 0.999  # share of the hidden area in one colour that counts as blank
+_JPEG_EDGE = _KEEP + 16  # JPEG compression can spread colour past the kept edge
 _JPEG_QUALITY = 95
 # Colour spaces whose decoded samples are the stored samples: an image
 # rewritten in them looks the same. Others (Indexed, Separation...) are
@@ -85,7 +84,10 @@ def hidden_image_pages(doc: pymupdf.Document) -> dict[int, int]:
             continue
         xrefs = [xref] + [s for s in [_smask(doc, xref)] if s is not None]
         try:
-            hidden = any(_has_content(_load(doc, x), visible, _JPEG_EDGE) for x in xrefs)
+            hidden = any(
+                _has_content(_load(doc, x), visible, _JPEG_EDGE if _is_jpeg(doc, x) else _KEEP)
+                for x in xrefs
+            )
         except (RuntimeError, ValueError) as exc:
             raise RedactionError(f"Could not verify hidden areas of image {xref}: {exc}") from exc
         if hidden:
@@ -171,6 +173,10 @@ def _is_stencil(doc: pymupdf.Document, xref: int) -> bool:
     return bool(doc.xref_get_key(xref, "ImageMask")[1] == "true")
 
 
+def _is_jpeg(doc: pymupdf.Document, xref: int) -> bool:
+    return "DCTDecode" in doc.xref_get_key(xref, "Filter")[1]
+
+
 def _smask(doc: pymupdf.Document, xref: int) -> int | None:
     kind, value = doc.xref_get_key(xref, "SMask")
     return int(value.split()[0]) if kind == "xref" else None
@@ -235,7 +241,8 @@ def _has_content(pix: pymupdf.Pixmap, visible: list[pymupdf.Rect], margin: int) 
     colors = set()
     for cell in _hidden_cells(pix, visible, margin):
         ratio, color = pix.color_topusage(clip=cell)
-        if ratio < _UNIFORM:
+        # Even a short name can occupy less than 0.1% of a mostly blank scan.
+        if ratio != 1.0:
             return True
         colors.add(bytes(color))
     return len(colors) > 1
@@ -260,9 +267,8 @@ def _blank(doc: pymupdf.Document, xref: int, visible: list[pymupdf.Rect]) -> boo
 
 def _write(doc: pymupdf.Document, xref: int, pix: pymupdf.Pixmap) -> None:
     """Store ``pix`` as image ``xref``, keeping its other keys (mask, intent...)."""
-    was_jpeg = "DCTDecode" in doc.xref_get_key(xref, "Filter")[1]
     data = None
-    if was_jpeg and pix.n in (1, 3):
+    if _is_jpeg(doc, xref) and pix.n in (1, 3):
         data = pix.tobytes("jpeg", jpg_quality=_JPEG_QUALITY)
     if data is not None:
         doc.update_stream(xref, data, compress=False)

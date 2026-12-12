@@ -24,6 +24,7 @@ from redact_pdf.document import (
     open_pdf,
     staged_output,
 )
+from redact_pdf.images import blank_hidden_image_areas, hidden_image_pages
 from redact_pdf.metadata import MetadataReport
 
 __all__ = ["TRIMMED_SUFFIX", "PageRemovalReport", "parse_pages", "remove_pages"]
@@ -51,6 +52,8 @@ class PageRemovalReport:
         metadata: What was removed from the file.
         leftovers: Page objects still in the file but not in its page list.
             Should be 0.
+        hidden_images: Images with newly hidden or cropped areas blanked.
+        image_leftovers: Images with remaining hidden content per output page.
     """
 
     output: Path
@@ -59,11 +62,13 @@ class PageRemovalReport:
     bookmarks: int = 0
     metadata: MetadataReport = field(default_factory=MetadataReport)
     leftovers: int = 0
+    hidden_images: int = 0
+    image_leftovers: dict[int, int] = field(default_factory=dict)
 
     @property
     def is_clean(self) -> bool:
         """True if nothing of the removed pages is left in the file."""
-        return self.leftovers == 0
+        return self.leftovers == 0 and not self.image_leftovers
 
 
 def parse_pages(spec: str | Iterable[int], page_count: int) -> list[int]:
@@ -148,11 +153,15 @@ def remove_pages(
         doc.set_toc(toc)
         _clear_references(doc, gone)
         report.pages_left = doc.page_count
+        # A retained page can still store a whole scan shared with a deleted page.
+        report.hidden_images = blank_hidden_image_areas(doc)
         data = doc.tobytes(garbage=4, deflate=True)
 
     with staged_output(dst) as staged:
         report.metadata, _ = clean_and_save(data, staged, scrub=scrub)
-        report.leftovers = _orphaned_pages(staged)
+        with open_pdf(staged) as out:
+            report.leftovers = _orphaned_pages(out)
+            report.image_leftovers = hidden_image_pages(out)
         if report.is_clean:
             staged.replace(dst)
             logger.info("Wrote %s without %d page(s)", dst, len(report.removed))
@@ -212,12 +221,11 @@ def _clear_references(doc: pymupdf.Document, gone: set[int]) -> None:
         doc.update_object(xref, cleared)
 
 
-def _orphaned_pages(path: Path) -> int:
+def _orphaned_pages(doc: pymupdf.Document) -> int:
     """Page objects in the file that are not in its page list."""
-    with pymupdf.open(path) as doc:
-        listed = {page.xref for page in doc}
-        return sum(
-            1
-            for xref in range(1, doc.xref_length())
-            if doc.xref_get_key(xref, "Type")[1] == "/Page" and xref not in listed
-        )
+    listed = {page.xref for page in doc.pages()}
+    return sum(
+        1
+        for xref in range(1, doc.xref_length())
+        if doc.xref_get_key(xref, "Type")[1] == "/Page" and xref not in listed
+    )

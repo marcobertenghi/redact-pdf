@@ -33,12 +33,37 @@ def test_no_email_flag(sample_pdf: Path, tmp_path: Path) -> None:
     assert main(["redact", str(sample_pdf), str(out), "--no-email"]) == EXIT_ERROR
 
 
-def test_terms_file(sample_pdf: Path, tmp_path: Path) -> None:
+@pytest.mark.parametrize("encoding", ["utf-8", "utf-8-sig"])
+def test_terms_file(sample_pdf: Path, tmp_path: Path, encoding: str) -> None:
     terms = tmp_path / "terms.txt"
-    terms.write_text("ACME GmbH\n", encoding="utf-8")
+    terms.write_text("ACME GmbH\n", encoding=encoding)
     out = tmp_path / "out.pdf"
-    assert main(["redact", str(sample_pdf), str(out), "-f", str(terms)]) == EXIT_OK
+    args = ["-f", str(terms), "--no-email"]
+    assert main(["verify", str(sample_pdf), *args]) == EXIT_LEFTOVERS
+    assert main(["redact", str(sample_pdf), str(out), *args]) == EXIT_OK
     assert "ACME" not in page_text(out)
+    assert "john.smith@acme.de" in page_text(out)
+    assert main(["verify", str(out), *args]) == EXIT_OK
+
+
+@pytest.mark.parametrize("contents", ["", "\ufeff  # comment\n \t\n"])
+@pytest.mark.parametrize("command", ["redact", "verify", "apply-boxes"])
+def test_empty_terms_file_is_an_error(
+    sample_pdf: Path,
+    tmp_path: Path,
+    contents: str,
+    command: str,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    terms = tmp_path / "terms.txt"
+    terms.write_text(contents, encoding="utf-8")
+    args = [command, str(sample_pdf), "-f", str(terms)]
+    if command == "apply-boxes":
+        args.extend(["--source", str(sample_pdf)])
+    assert main(args) == EXIT_ERROR
+    error = capsys.readouterr().err
+    assert "No terms" in error and str(terms) in error
+    assert list(tmp_path.glob("*.pdf")) == [sample_pdf]
 
 
 @pytest.mark.parametrize("from_file", [False, True], ids=["term-option", "terms-file"])

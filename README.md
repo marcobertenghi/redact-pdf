@@ -59,7 +59,9 @@ redact-pdf redact in.pdf -f terms.txt --dry-run
 redact-pdf redact in.pdf -f terms.txt
 ```
 
-Put one term per line in `terms.txt`, or pass terms directly with `-t "John Smith" -t "ACME"`. The preview lists match counts, names inferred from emails and pages with images. Both commands warn about literal terms they couldn’t find. Check the spelling and review those terms visually.
+Use a UTF-8 `terms.txt` with one term per line, or pass terms directly with `-t "John Smith" -t "ACME"`. Empty and comment-only files stop the command. The preview lists match counts, names inferred from emails and pages with images. Both commands warn about literal terms they couldn’t find. Check the spelling and review those terms visually.
+
+**Keep terminal output private.** Reports and warnings can include names, email addresses and search terms, even during a dry run. Check logs and screenshots before sharing them. Use `-f` to keep terms out of your shell’s command history.
 
 ### 2. Review and mark what remains
 
@@ -113,7 +115,7 @@ The input is never overwritten. For `redact`, `apply-boxes`, and `remove-pages`,
 
 - **Terms match whole words, ignoring case.** `-t "ETH"` matches "ETH", "eth" and the "ETH" in "ETH-Zurich", while preserving "methodology", "Whether" and "ethz". Accented Unicode text, line breaks and end-of-line hyphenation are supported.
 - **Regexes follow the pattern you provide.** Add `(?i)` for case-insensitive matching. Use a regex for intentional substring matching, such as `-r "(?i)Smith"` to match within "Smithson".
-- **Email-derived names are best effort.** Check the report: a person's name can also be an ordinary word. Disable this behavior with `--no-email-names` or `--no-email-domains`; use `--no-email` to keep email addresses too.
+- **Email detection handles common line wraps** around `@` and dots. Check the report for inferred names that are also ordinary words. Disable inference with `--no-email-names` or `--no-email-domains`. Use `--no-email` to keep email addresses too.
 - **Comments and forms are merged into the page** before automatic redaction, so they are no longer editable. The [`--keep-annotations` option](docs/reference.md#comments-and-form-fields) has different redaction coverage.
 
 If a label matches a search rule, the tool uses a safe fallback. Verification flags matching text even when it looks like a label.
@@ -124,7 +126,7 @@ For all options, label customization, exit codes and cleanup details, see the [c
 
 Text inside images and text converted to vector outlines need manual review. Letter-spaced text, unlisted spelling variants and obfuscated emails may also be missed. Encrypted PDFs must be decrypted first.
 
-Hidden-image cleanup excludes inline images and stencil masks; embedded image metadata is cleaned only for JPEGs. See [limitations](docs/reference.md#limitations) for details.
+`redact`, `apply-boxes` and `remove-pages` also clean hidden parts of cropped images and scans shared across pages. This excludes inline images and stencil masks. Embedded image metadata is cleaned only for JPEGs. See [limitations](docs/reference.md#limitations) for details.
 
 **Always review the final document before sharing.** Automated redaction removes known matches; surrounding context can still identify a person or organisation.
 

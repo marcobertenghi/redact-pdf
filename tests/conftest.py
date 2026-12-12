@@ -9,6 +9,23 @@ import pytest
 
 
 @pytest.fixture
+def split_scan(tmp_path: Path) -> Path:
+    """Two pages sharing one scan. The name covers under 0.1% of the top half."""
+    path = tmp_path / "split.pdf"
+    with pymupdf.open() as art:
+        page = art.new_page(width=1600, height=2200)
+        page.insert_text((100, 600), "ALICE PARKER", fontsize=18)
+        page.insert_text((100, 1700), "Other content", fontsize=36)
+        scan = page.get_pixmap(colorspace=pymupdf.csGRAY)
+    with pymupdf.open() as doc:
+        for top in (0, -550):
+            page = doc.new_page(width=800, height=550)
+            page.insert_image(pymupdf.Rect(0, top, 800, top + 1100), pixmap=scan)
+        doc.save(path)
+    return path
+
+
+@pytest.fixture
 def sample_pdf(tmp_path: Path) -> Path:
     """Two-page PDF with names, an email, an image and identifying metadata."""
     path = tmp_path / "sample.pdf"

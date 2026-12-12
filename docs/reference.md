@@ -35,7 +35,7 @@ redact-pdf redact ./documents ./redacted -f terms.txt
 | `OUTPUT` | Optional. File or directory. Default: `<input>_REDACTED.pdf` next to the input. |
 | `--dry-run` | Preview matches for a file or folder. Existing outputs are left untouched. |
 | `-t, --term TEXT` | Literal text to match as whole words, case-insensitive. Repeatable. |
-| `-f, --terms-file FILE` | One term per line; lines starting with `#` are ignored. |
+| `-f, --terms-file FILE` | UTF-8 with or without a byte order mark (BOM). Use one term per line. Blank lines and lines starting with `#` are ignored. |
 | `-r, --regex PATTERN` | Regular expression to match. Repeatable. |
 | `--no-email` | Don't redact email addresses (they are redacted by default). |
 | `--no-email-domains` | Don't redact organisation names taken from email domains (see below). |
@@ -60,6 +60,10 @@ Use `--dry-run` to review page matches, inferred names and organisations, bookma
 
 Both preview and redaction warn if a literal from `-t` or `-f` has no match. A shorter term inside a longer match still counts as found. Warnings are advisory and leave the exit code alone. Check for typos, alternate spellings and text stored in images.
 
+If you supply `-f`, the file must contain at least one term. An empty or comment-only file stops `redact`, `verify` and `apply-boxes` with exit code 2, even when other rules are enabled. Omit `-f` to use the other rules alone.
+
+Treat terminal output and captured logs as sensitive. Reports, warnings and verification results can contain the original text you’re removing.
+
 ### Labels
 
 Each box says what kind of text it replaced:
@@ -78,6 +82,8 @@ A label is drawn only if it fits its box at a readable size; otherwise the box s
 ### Built-in email detection
 
 Email addresses are matched with a pragmatic pattern (`redact_pdf.EMAIL_PATTERN`) that handles what appears in real documents: dots, `+tags`, hyphens and underscores, subdomains (`mail.example.co.uk`), uppercase, and non-ASCII letters (`jürgen.müller@beispiel.de`). Surrounding punctuation such as `<...>`, `(...)`, a trailing full stop or a `mailto:` prefix is not included in the match. It deliberately does not match `user@localhost` or addresses with numeric "TLDs", which are rarely real email addresses in documents and mostly cause false positives. Repetitions are length-bounded, so matching stays fast even on unusual text.
+
+The built-in matcher recognises common same-page line breaks next to `@` and dots. For example, `jane.` on one line and `parker@acme.ch` on the next count as one address. It removes both fragments and uses the joined address for name and organisation inference. A dot at the end of a sentence can be ambiguous. Check addresses embedded in prose and multi-part domains manually, especially if the report lists only part of an address. Splits within a word or across pages can also be missed. Custom regexes still see the original line breaks.
 
 ### Organisation names from email domains
 
@@ -173,7 +179,7 @@ redact-pdf remove-pages report.pdf 92-                 # page 92 to the end
 
 Removes the pages and everything only they use: text, images, fonts, comments and form fields. Bookmarks to removed pages are dropped (their titles would otherwise stay in the file), as are links and named jump targets that led there. The remaining pages follow on directly: old page 101 becomes page 92. Page numbers are given as in the input file.
 
-Deleting a page from the page list alone is not enough, because a jump target, the "open at" action or a form field can still point to it and keep it, with all its content, in the file. `remove-pages` clears those references and checks afterwards that no removed page is left. Metadata and hidden content are removed as in `redact`; `--no-scrub` keeps links, attachments and scripts.
+Deleting a page from the page list alone is not enough, because a jump target, the "open at" action or a form field can still point to it and keep it, with all its content, in the file. `remove-pages` clears those references and cleans [hidden image areas](#hidden-image-areas) after removing the pages. It checks the saved file for both leftover page objects and hidden image content before publishing. `--no-scrub` keeps links, attachments and scripts but still cleans shared scans.
 
 Numbers printed on the pages themselves (a footer reading "Page 101") are not changed. Custom page labels (viewer numbering such as i, ii, 1, 2) are kept as defined.
 
@@ -191,7 +197,7 @@ Renders every page, including annotations, to an image. Nothing hidden survives,
 | Code | Meaning |
 | --- | --- |
 | `0` | Command succeeded. For `--dry-run`, the preview completed without writing a PDF. |
-| `1` | Matches remain in the candidate output (not published) or the file passed to `verify`; for `apply-boxes`: failed text checks, no boxes found, text left under a box, or a mark that does not hide text; for `remove-pages`: a removed page is still in the file |
+| `1` | Matches or hidden image content remain in the candidate output (not published) or the file passed to `verify`. Also covers missing boxes, text left under a box or a mark that does not hide text in `apply-boxes`, and leftover page objects in `remove-pages`. |
 | `2` | Error, e.g. missing file, encrypted PDF, invalid arguments |
 
 This makes the tool easy to use in scripts and CI pipelines.
@@ -233,7 +239,9 @@ A page often shows only part of a stored image. Word, browsers and Confluence cr
 
 This also undermines redaction: a box blanks the pixels under it only in the copy on its own page. A logo blacked out on page 4 stays intact in the copy stored with page 5.
 
-`redact` and `apply-boxes` therefore replace every image area that no page shows with white, including the image's transparency mask, after redacting. What the pages show is unchanged: lossless images are rewritten pixel for pixel, and JPEGs are re-compressed at high quality (differences of a few colour levels at most). Images whose hidden area is already blank are left as they are. `verify` reports images that still hold content in such areas.
+`redact`, `apply-boxes` and `remove-pages` blank hidden areas of supported images and their transparency masks. A hidden region must be a single colour to count as blank, so even a small name on an otherwise white scan triggers cleanup. Visible pixels are preserved in lossless images. JPEGs are re-compressed at high quality.
+
+Cleanup keeps a two-pixel margin around visible content for rendering. Verification checks beyond that margin and allows an extra 16 pixels for JPEG compression artefacts. `verify` reports images that still contain hidden detail beyond those margins.
 
 **Why not exiftool?** For PDFs, exiftool only knows the document info dictionary and document-level XMP; the other places in the table are invisible to it. Its PDF edits are also incremental: `exiftool -all= file.pdf` appends an update that hides the old values, but leaves them in the file, and exiftool itself warns that deleted tags can be recovered. exiftool is still a handy way to *check* the result:
 

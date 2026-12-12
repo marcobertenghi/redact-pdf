@@ -77,6 +77,39 @@ def test_split_screenshot_both_copies_are_blanked(tmp_path: Path) -> None:
             assert GREY in seen
 
 
+def test_ink_mark_removes_small_name_from_both_copies(split_scan: Path, tmp_path: Path) -> None:
+    reviewed = tmp_path / "reviewed.pdf"
+    with pymupdf.open(redact_pdf(split_scan).output) as doc:
+        page = doc[0]
+        mark = page.add_ink_annot([[(46, 293), (150, 293)]])
+        mark.set_border(width=50)
+        mark.update()
+        before = doc[1].get_pixmap().digest
+        doc.save(reviewed)
+
+    report = apply_boxes(reviewed, annotations_only=True, source=split_scan)
+    assert report.is_clean and report.total == 1
+    with pymupdf.open(report.output) as doc:
+        assert doc[1].get_pixmap().digest == before
+        for page in doc:
+            [image] = page.get_images()
+            scan = pymupdf.Pixmap(doc, image[0])
+            assert scan.samples[: 1100 * scan.stride] == b"\xff" * (1100 * scan.stride)
+
+
+def test_tiny_mark_close_to_lossless_crop_is_detected(tmp_path: Path) -> None:
+    pix = tall_image()
+    pix.set_rect(pymupdf.IRect(0, 400, 200, 800), GREY)
+    pix.set_pixel(40, 409, BLUE)
+    src = cropped_image(tmp_path / "in.pdf", pix)
+    assert HIDDEN_IMAGE in verify_pdf(src)[1]
+    report = redact_pdf(src)
+    with pymupdf.open(report.output) as doc:
+        cleaned = pymupdf.Pixmap(doc, doc[0].get_images()[0][0])
+        assert cleaned.pixel(40, 409) == (255, 255, 255)
+        assert cleaned.pixel(40, 120) == RED
+
+
 def test_cropped_image_is_blanked_by_redact(tmp_path: Path) -> None:
     report = redact_pdf(cropped_image(tmp_path / "in.pdf"), tmp_path / "out.pdf")
     assert report.hidden_images == 1
@@ -141,6 +174,21 @@ def test_jpeg_stays_jpeg(tmp_path: Path) -> None:
         assert hidden_image_pages(doc) == {}  # JPEG noise at the edge is not content
         pix = pymupdf.Pixmap(doc, xref)
         assert pix.pixel(40, 520) == (255, 255, 255)  # the cropped-off blue mark
+
+
+def test_jpeg_edge_tolerance_does_not_hide_sparse_detail(tmp_path: Path) -> None:
+    pix = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 800, 3200), False)
+    pix.clear_with(255)
+    pix.set_rect(pymupdf.IRect(0, 1550, 800, 1600), RED)  # colour right up to the crop
+    pix.set_rect(pymupdf.IRect(50, 1750, 65, 1765), (0, 0, 0))  # tiny hidden mark
+    src = cropped_image(tmp_path / "clip.pdf", jpeg=pix.tobytes("jpeg", jpg_quality=95))
+    assert HIDDEN_IMAGE in verify_pdf(src)[1]
+    report = redact_pdf(src)
+    assert report.is_clean
+    with pymupdf.open(report.output) as doc:
+        cleaned = pymupdf.Pixmap(doc, doc[0].get_images()[0][0])
+        assert cleaned.pixel(57, 1757) == (255, 255, 255)
+        assert cleaned.pixel(340, 1580)[0] > 180 and cleaned.pixel(340, 1580)[1] < 20
 
 
 def test_transparency_mask_is_blanked_too(tmp_path: Path) -> None:

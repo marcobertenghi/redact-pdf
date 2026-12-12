@@ -30,6 +30,7 @@ __all__ = [
     "PageText",
     "Span",
     "build_matchers",
+    "email_address",
     "email_domain_term",
     "find_in_text",
     "find_on_page",
@@ -41,14 +42,26 @@ __all__ = [
     "whole_word",
 ]
 
+# Allow a single line break with indentation, never ordinary space or a blank line.
+_BREAK = r"[ \t\u00a0]{0,16}\r?\n[ \t\u00a0]{0,16}"
+_WRAP = rf"(?:{_BREAK})?"
+_LOCAL = r"[\w%+-]{1,64}"
+_DOMAIN = r"[\w-]{1,63}"
 EMAIL_PATTERN = re.compile(
-    r"""
+    rf"""
     (?<![\w%+-])                     # not in the middle of a longer token
-    [\w%+-]{1,64}(?:\.[\w%+-]{1,64}){0,15}   # local part: dot-separated, no double dots
-    @
-    (?:[\w-]{1,63}\.){1,10}          # domain labels: mail. example.
-    [^\W\d_]{2,63}                   # top-level domain: letters only (excludes 1.2@3.4)
-    (?![\w-])                        # TLD must end here
+    # Join after a local-part dot only for a standalone or delimited address
+    # with one component left before @. Keep "Thanks.\njane.parker@..." separate.
+    (?:
+        (?<!\w[ \t]) {_LOCAL} (?:\. {_LOCAL}){{0,14}} \. {_BREAK} {_LOCAL}
+      | {_LOCAL} (?:{_WRAP} \. {_LOCAL}){{0,15}}
+    )
+    {_WRAP} @ {_WRAP}
+    {_DOMAIN} {_WRAP} \. {_WRAP}
+    # After a complete domain, don't swallow the next sentence after a full stop.
+    (?:{_DOMAIN} {_WRAP} \.){{0,9}}
+    [^\W\d_]{{2,63}}                 # top-level domain: letters only (excludes 1.2@3.4)
+    (?![\w@-])                       # TLD must end here
     """,
     re.VERBOSE,
 )
@@ -118,7 +131,14 @@ class Matcher:
     kind: str = TERM
 
     def name(self, match: re.Match[str]) -> str:
+        if self.kind == EMAIL:
+            return email_address(match)
         return self.key if self.key is not None else " ".join(match.group(0).split())
+
+
+def email_address(match: re.Match[str]) -> str:
+    """Keep original match offsets for boxes, but use the joined address everywhere else."""
+    return "".join(match.group(0).split())
 
 
 def normalise_terms(terms: Iterable[str]) -> list[str]:

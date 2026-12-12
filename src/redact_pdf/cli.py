@@ -49,7 +49,7 @@ def _add_match_args(parser: argparse.ArgumentParser) -> None:
     )  # fmt: skip
     group.add_argument(
         "-f", "--terms-file", type=Path, metavar="FILE",
-        help="file with one term per line; '#' starts a comment",
+        help="UTF-8 file with at least one term, one per line. Lines starting with '#' are ignored",
     )  # fmt: skip
     group.add_argument(
         "-r", "--regex", action="append", default=[], type=_regex, metavar="PATTERN",
@@ -216,7 +216,10 @@ def build_parser() -> argparse.ArgumentParser:
 def _collect_terms(args: argparse.Namespace) -> list[str]:
     terms: list[str] = list(args.term)
     if args.terms_file:
-        terms.extend(load_terms(args.terms_file))
+        from_file = load_terms(args.terms_file)
+        if not from_file:
+            raise ValueError(f"No terms in {args.terms_file}. Add at least one non-comment line.")
+        terms.extend(from_file)
     return [term for term in terms if term.strip()]
 
 
@@ -349,6 +352,13 @@ def _ranges(pages: list[int]) -> str:
     return ", ".join(str(a) if a == b else f"{a}-{b}" for a, b in runs)
 
 
+def _print_image_checks(report: PageRemovalReport | BoxReport) -> None:
+    if report.hidden_images:
+        print(f"  image areas no page shows, blanked: {report.hidden_images} image(s)")
+    for page, n in sorted(report.image_leftovers.items()):
+        print(f"  WARNING page {page}: {n} image(s) still have content no page shows")
+
+
 def _print_removal_report(report: PageRemovalReport) -> None:
     print(
         f"{report.output}: removed {len(report.removed)} page(s) ({_ranges(report.removed)}), "
@@ -360,6 +370,7 @@ def _print_removal_report(report: PageRemovalReport) -> None:
         print(f"  metadata removed: {report.metadata.summary()}")
     if report.leftovers:
         print(f"  WARNING {report.leftovers} removed page object(s) still in the file")
+    _print_image_checks(report)
 
 
 def _cmd_remove_pages(args: argparse.Namespace) -> int:
@@ -388,8 +399,7 @@ def _print_box_report(report: BoxReport, *, annotations_only: bool = False) -> N
         print(f"  annotation boxes, pages: {_pages(report.annotations)}")
     if report.metadata:
         print(f"  metadata removed: {report.metadata.summary()}")
-    if report.hidden_images:
-        print(f"  image areas no page shows, blanked: {report.hidden_images} image(s)")
+    _print_image_checks(report)
     if not report.total:
         if annotations_only:
             print(
@@ -407,13 +417,11 @@ def _print_box_report(report: BoxReport, *, annotations_only: bool = False) -> N
         print(f"  WARNING page {page}: text still under {n} box(es)")
     for page, remaining in sorted(report.text_leftovers.items()):
         print(f"  WARNING {_where(page)}: still found {', '.join(remaining)}")
-    for page, n in sorted(report.image_leftovers.items()):
-        print(f"  WARNING page {page}: {n} image(s) still have content no page shows")
 
 
 def _cmd_apply_boxes(args: argparse.Namespace) -> int:
     terms = _collect_terms(args)
-    if (args.term or args.terms_file) and not terms and not args.regex and not args.source:
+    if args.term and not terms and not args.regex and not args.source:
         raise ValueError("No terms to verify: check your terms file or -t options.")
     report = apply_boxes(
         args.input,

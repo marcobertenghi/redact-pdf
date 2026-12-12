@@ -26,7 +26,14 @@ import unicodedata
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 
-from redact_pdf.matching import EMAIL_PATTERN, NAME, Matcher, term_matcher, whole_word
+from redact_pdf.matching import (
+    EMAIL_PATTERN,
+    NAME,
+    Matcher,
+    email_address,
+    term_matcher,
+    whole_word,
+)
 
 __all__ = ["NAME_STOPWORDS", "NameTerms", "display_names", "email_name_terms", "loose_matcher"]
 
@@ -190,7 +197,7 @@ def display_names(text: str) -> Iterator[tuple[str, str]]:
                 start -= 1
         name = " ".join(text[start:end].replace(",", " ").split())
         if name:
-            yield unicodedata.normalize("NFC", name), m.group(0)
+            yield unicodedata.normalize("NFC", name), email_address(m)
 
 
 def _name_words(name: str, address: str) -> list[str] | None:
@@ -279,7 +286,7 @@ def email_name_terms(text: str) -> NameTerms:
                 result.add(address, word, _name_matcher(word))
 
     for m in EMAIL_PATTERN.finditer(text):
-        address = m.group(0)
+        address = email_address(m)
         if _is_mailing_list(address):
             continue
         known = [_fold(w) for w in shown.get(address.lower(), [])]
